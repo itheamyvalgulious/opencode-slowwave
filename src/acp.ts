@@ -113,7 +113,11 @@ export type FirstTurnInjectorDeps = {
   getSessionInfo: (sessionID: string) => Promise<SessionInfo | undefined>
   getState: () => Promise<{ injectedSessions?: InjectedSessions }>
   saveState: (state: { injectedSessions?: InjectedSessions }) => Promise<void>
-  buildBlock: (sessionID: string, info: SessionInfo) => Promise<string | undefined>
+  /**
+   * v3: the current user text is passed through so the block can be built by
+   * the query-aware retriever instead of a static "top core facts" dump.
+   */
+  buildBlock: (sessionID: string, info: SessionInfo, promptText?: string) => Promise<string | undefined>
   now?: () => number
   /** Persisted id cap: oldest entries are trimmed beyond it. */
   maxInjected?: number
@@ -175,7 +179,7 @@ export function createFirstTurnInjector(deps: FirstTurnInjectorDeps) {
       deps.log?.("debug", "acp l0 skipped: already injected (persisted)", { sessionID })
       return false
     }
-    const block = await deps.buildBlock(sessionID, info ?? {})
+    const block = await deps.buildBlock(sessionID, info ?? {}, text)
     if (!block) return false
 
     prompt.text = `${block}\n\n${text}`

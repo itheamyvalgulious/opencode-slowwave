@@ -2,9 +2,9 @@
 // Split out of index.ts so persistence concerns have a single boundary; the
 // consolidation and tool paths all go through these helpers.
 
-import { mkdir, open, readFile, rename, unlink, writeFile } from "fs/promises"
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "fs/promises"
 import path from "path"
-import { CONFIG, DATA_DIR, LOCK_FILE, STATE_FILE, STORE_FILE, SUMMARY_FILE } from "./config.ts"
+import { DATA_DIR, LOCK_FILE, STATE_FILE, STORE_FILE, SUMMARY_FILE } from "./config.ts"
 import { emptyStore, normalizeStore, type Store } from "./core.ts"
 
 function now() {
@@ -15,15 +15,77 @@ function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
+// A lock older than this is abandoned even when its PID is still alive (e.g.
+// a recycled PID or a hung holder). 30s is far longer than any single critical
+// section after the /dream refactor (snapshot + merge are both <10ms).
+export const LOCK_STALE_MS = 30_000
+
+type LockInfo = { pid?: number; ts?: number; token?: string }
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // EPERM means the PID exists but belongs to another user: alive.
+    return (err as { code?: string }).code === "EPERM"
+  }
+}
+
+async function readLockInfo(): Promise<{ info: LockInfo | null; mtimeMs: number } | null> {
+  try {
+    const [raw, st] = await Promise.all([readFile(LOCK_FILE, "utf8"), stat(LOCK_FILE)])
+    let info: LockInfo | null = null
+    try {
+      info = JSON.parse(raw) as LockInfo
+    } catch {
+      info = null
+    }
+    return { info, mtimeMs: st.mtimeMs }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * A lock is stale when (a) its recorded timestamp is older than
+ * LOCK_STALE_MS, or (b) its recorded PID is no longer alive on this host.
+ * A freshly created but still EMPTY lock (the holder has not written metadata
+ * yet) is never considered stale: its mtime is used as the timestamp.
+ */
+async function lockIsStale(): Promise<boolean> {
+  const lock = await readLockInfo()
+  if (!lock) return false
+  const { info, mtimeMs } = lock
+  const ts = typeof info?.ts === "number" && Number.isFinite(info.ts) ? info.ts : mtimeMs
+  if (now() - ts > LOCK_STALE_MS) return true
+  const pid = typeof info?.pid === "number" && Number.isFinite(info.pid) ? info.pid : undefined
+  if (pid && pid !== process.pid && !pidAlive(pid)) return true
+  return false
+}
+
 export async function withLock<T>(fn: () => Promise<T>): Promise<T> {
   await mkdir(DATA_DIR, { recursive: true }).catch(() => {})
+  const token = process.pid + ":" + now().toString(36) + ":" + Math.random().toString(36).slice(2, 8)
   let fd: Awaited<ReturnType<typeof open>> | undefined
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 60; i++) {
     try {
       fd = await open(LOCK_FILE, "wx")
+      // Record holder identity immediately so a crashed holder is detectable
+      // (stale-lock recovery) and a late release cannot delete a lock that was
+      // already recovered and re-acquired by another process.
+      await fd.writeFile(JSON.stringify({ pid: process.pid, ts: now(), token }), "utf8")
       break
     } catch {
-      await sleep(50)
+      if (fd) {
+        await fd.close().catch(() => {})
+        fd = undefined
+      }
+      if (await lockIsStale()) {
+        await unlink(LOCK_FILE).catch(() => {})
+        continue
+      }
+      await sleep(i < 12 ? 25 : 50)
     }
   }
   if (!fd) throw new Error("memory store lock timeout")
@@ -31,22 +93,44 @@ export async function withLock<T>(fn: () => Promise<T>): Promise<T> {
     return await fn()
   } finally {
     await fd.close().catch(() => {})
-    await unlink(LOCK_FILE).catch(() => {})
+    const held = await readLockInfo()
+    if (held?.info?.token === token) await unlink(LOCK_FILE).catch(() => {})
+  }
+}
+
+type ReadOutcome<T> = { ok: true; value: T } | { ok: false; missing: boolean; corrupt: boolean }
+
+async function readJsonFile<T>(file: string): Promise<ReadOutcome<T>> {
+  let raw: string
+  try {
+    raw = await readFile(file, "utf8")
+  } catch {
+    return { ok: false, missing: true, corrupt: false }
+  }
+  if (!raw.trim()) return { ok: false, missing: true, corrupt: false }
+  try {
+    return { ok: true, value: JSON.parse(raw) as T }
+  } catch {
+    return { ok: false, missing: false, corrupt: true }
   }
 }
 
 async function readJson<T>(file: string, fallback: T): Promise<T> {
-  try {
-    return JSON.parse(await readFile(file, "utf8")) as T
-  } catch {
-    return fallback
-  }
+  const outcome = await readJsonFile<T>(file)
+  return outcome.ok ? outcome.value : fallback
 }
 
 async function writeJson(file: string, value: unknown) {
   await mkdir(path.dirname(file), { recursive: true }).catch(() => {})
-  const tmp = `${file}.tmp`
+  const tmp = file + ".tmp"
   await writeFile(tmp, JSON.stringify(value, null, 2), "utf8")
+  await rename(tmp, file)
+}
+
+async function writeTextAtomic(file: string, body: string) {
+  await mkdir(path.dirname(file), { recursive: true }).catch(() => {})
+  const tmp = file + ".tmp"
+  await writeFile(tmp, body, "utf8")
   await rename(tmp, file)
 }
 
@@ -56,8 +140,24 @@ async function writeJson(file: string, value: unknown) {
 // No lock needed on read: writeJson uses an atomic rename, so we always see
 // a complete file (old or new version). This also avoids nested locks inside
 // the critical sections that call readStore() themselves.
+//
+// Corruption policy (H5): a non-empty store.json that fails to parse is
+// QUARANTINED to store.json.bad.<ts> (never silently overwritten) and the
+// last good store.json.bak is restored. An unreadable backup degrades to an
+// empty store, but the quarantine file always keeps the damaged original.
 async function readStore(): Promise<Store> {
-  return normalizeStore(await readJson<Store>(STORE_FILE, emptyStore()))
+  const primary = await readJsonFile<Store>(STORE_FILE)
+  if (primary.ok) return normalizeStore(primary.value)
+  if (primary.missing) return emptyStore()
+  const quarantined = STORE_FILE + ".bad." + now()
+  await rename(STORE_FILE, quarantined).catch(() => {})
+  const backup = await readJsonFile<Store>(STORE_FILE + ".bak")
+  if (backup.ok) {
+    const restored = normalizeStore(backup.value)
+    await writeJson(STORE_FILE, restored).catch(() => {})
+    return restored
+  }
+  return emptyStore()
 }
 
 export async function getStore(): Promise<Store> {
@@ -65,11 +165,24 @@ export async function getStore(): Promise<Store> {
 }
 
 export async function writeStore(store: Store) {
+  // Keep the last KNOWN-GOOD store as store.json.bak before overwriting it:
+  // only a parseable snapshot is a valid backup, and a corrupt file must not
+  // overwrite the good one.
+  try {
+    const raw = await readFile(STORE_FILE, "utf8")
+    if (raw.trim()) {
+      JSON.parse(raw)
+      await writeFile(STORE_FILE + ".bak", raw, "utf8")
+    }
+  } catch {
+    /* missing or corrupt store: nothing worth backing up */
+  }
   await writeJson(STORE_FILE, store)
-  await writeFile(
+  await writeTextAtomic(
     SUMMARY_FILE,
-    `# opencode memory summary\n\nUpdated: ${new Date(store.updatedAt).toISOString()}\n\n${store.summary || "_No summary yet — it is generated after the first consolidation._"}\n`,
-    "utf8",
+    "# opencode memory summary\n\nUpdated: " + new Date(store.updatedAt).toISOString() + "\n\n" +
+      (store.summary || "_No summary yet — it is generated after the first consolidation._") +
+      "\n",
   )
 }
 

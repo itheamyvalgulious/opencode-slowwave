@@ -3,6 +3,82 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.1.0] - 2026-12-22
+
+### Added
+
+- Dual embedding providers with a single switch (`embeddingProvider`):
+  `opencode-go` (OpenAI-compatible `/embeddings`, `gemini-embedding-2`, 3072-d,
+  OAuth token read read-only from OpenCode's SQLite `opencode.db`, browser
+  `User-Agent` so Cloudflare does not answer 1010) and `local-ollama`
+  (`/api/embed`, `qwen3-embedding:0.6b`, 1024-d, `keep_alive: "2m"`, optional
+  `numGpu`). `off` disables dense embeddings entirely (zero HTTP calls).
+- `embeddingProfiles` map (user partial objects merged over the built-ins) and
+  optional `embeddingFallback` (`opencode-go` -> `local-ollama`, or `off`).
+  Env equivalents: `OPENCODE_MEMORY_EMBEDDING_PROVIDER`,
+  `OPENCODE_MEMORY_EMBEDDING_FALLBACK`, `OPENCODE_MEMORY_EMBEDDING_PROFILES`.
+- `src/embed.ts`: `createProfiledEmbedder`, OpenAI transport with 60 s token
+  cache + single 401 re-read, `parseOpenAiEmbeddings` (`.index` ordering),
+  `createDisabledEmbedder`, `profileCacheFile`.
+- `memory_inspect show="stats"` and the load log now report the active
+  embedding provider, model, dimension and fallback (never a credential).
+- `docs/BENCHMARK_v3.md`: published v3 leaderboard (recall/write/dream).
+- `tests/v3-embed-profiles.test.ts` (26 tests): request shape, Cloudflare UA,
+  real `bun:sqlite` OAuth read, 401 refresh, index sorting, Ollama
+  `keep_alive`/`num_gpu`, 3072 <-> 1024 <-> off switching, 503/timeout
+  fallback, a live 1024-d Ollama round-trip and the plugin wiring.
+
+### Changed
+
+- Dense-embedding cache keys are namespaced `<profile>:<model>:<sha256(text)>`
+  and each profile writes its own cache file, so switching providers can never
+  return a vector of the wrong width.
+- `cosineSimilarity` returns `0` for vectors of different length instead of
+  comparing the first N components.
+- The live recall query splits its 1500-2500 ms budget between the active
+  provider (~60%) and the fallback, so a stalled cloud call still yields
+  vectors inside the hook deadline.
+- `embeddingUrl` / `embeddingModel` remain supported and now override the
+  `local-ollama` profile (unchanged behaviour for existing installs).
+
+## [3.0.0] — 2026-12-21
+
+### Added
+
+- `src/scope.ts`: canonical project identity (`canonicalizeDir`, `isProjectVisible`,
+  `detectScopeLeak`) — symlink resolution, configurable path aliases
+  (`pathAliases` / `OPENCODE_MEMORY_PATH_ALIASES`), sibling auto-mapping and the
+  built-in `/home/<user>/projects` → `/dat/projects` rule.
+- `src/redact.ts`: credential-shaped token redaction ported from oh-my-pi
+  (`sk-`, `ghp_`, `Bearer`, `AIza`, AWS, PEM, JWT, keyword-anchored secrets).
+- `src/embed.ts`: local Ollama embeddings (`qwen3-embedding:0.6b`, 1024-d,
+  350-char prefix, batches ≤ 8) with a content-hash disk cache and graceful
+  lexical-only fallback when Ollama is unreachable.
+- `src/fts.ts`: CJK bigram + technical identifier tokenizer (single CJK chars are
+  never indexed), rich CN/EN/mesh stopword list, bun:sqlite FTS5 index and a
+  pure-JS BM25 fallback.
+- `src/recall.ts`: precision-first hybrid retrieval with RRF + max-signal fusion,
+  scoped filtering, a fast abstain gate and an abstain-capable LLM reranker that
+  renders at most 4 selected entries in a compact `<memory>` block.
+- `src/write.ts`: tiered transcript renderer, neighbour-aware extraction prompt
+  with an explicit forbidden list, secret/pollution/dedup guards and truncation
+  salvage.
+- `src/dream.ts`: five-phase verified consolidation (`dreamStore` for D1,
+  `dreamSessions` for D2) with anti-wipe batching, deterministic pollution
+  archiving, cluster merge, SUMMARY.md regeneration and an integrity check.
+- `memory_dream` tool and `/dream` slash command (`commands/dream.md`).
+
+### Changed
+
+- SURFACE is query-aware: no static core-slot dumping. Builds the block from the
+  current user text (including ACP first-turn injection) and injects nothing
+  when the reranker abstains.
+- Plugin options are read from `opencode.json` (`auto`, `rerank`, `dreamModel`,
+  `rerankModel`, `embeddingUrl`, `embeddingModel`, `pathAliases`, `maxChars`,
+  `minSubstantiveChars`) alongside the existing env vars.
+- New tests (`tests/v3.test.ts`, `tests/v3-dream.test.ts`) pin the scope,
+  redaction, tokenizer, abstain, anti-wipe and project-isolation contracts.
+
 ## [2.1.2] — 2026-12-21
 
 ### Fixed

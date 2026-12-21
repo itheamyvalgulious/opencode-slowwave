@@ -1,21 +1,26 @@
 {
   "name": "opencode-memory",
-  "version": "2.1.2",
+  "version": "3.1.0",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "bench": "bun bench/run.ts"
   },
-  "description": "Local-first persistent memory for OpenCode (v2 plugin API).",
+  "description": "Local-first persistent memory for OpenCode (v3: canonical scope, precision-first recall, verified dream consolidation).",
   "type": "module",
   "exports": {
     ".": "./index.ts",
     "./store": "./src/store.ts",
-    "./core": "./src/core.ts"
+    "./core": "./src/core.ts",
+    "./recall": "./src/recall.ts",
+    "./write": "./src/write.ts",
+    "./dream": "./src/dream.ts",
+    "./scope": "./src/scope.ts"
   },
   "files": [
     "index.ts",
     "src",
+    "commands",
     "README.md",
     "LICENSE"
   ],

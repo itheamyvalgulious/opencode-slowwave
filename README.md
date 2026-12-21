@@ -11,6 +11,39 @@ WRITE → DREAM → SURFACE lifecycle:
 - DREAM: headless conversation consolidation
 - SURFACE: selective memory injection into future prompts
 
+## v3.0 highlights
+
+v3.0 is a redesign of the SURFACE and DREAM paths around one rule: **a memory
+is only injected when it directly helps the current message**.
+
+- **Canonical project identity** (`src/scope.ts`): `/home/<user>/projects/x`
+  (symlink), configured `pathAliases` / `OPENCODE_MEMORY_PATH_ALIASES` and a
+  matching sibling on disk all resolve to ONE project id, so a memory written
+  under `/dat/projects/x` is found from a session that reports the raw home
+  path. Global entries that plainly describe one repository are detected as
+  scope leaks instead of polluting every project.
+- **Precision-first recall** (`src/recall.ts`): trivial/ack/liveness turns and
+  short live-state commands abstain with zero LLM calls; `<mesh-message>`
+  subagent dispatches are not treated as user queries. Real requests go through
+  dense (Ollama `qwen3-embedding:0.6b`, 1024-d, disk-cached) + CJK-bigram /
+  technical-symbol BM25 fusion, then an **abstain-capable reranker** that may
+  return `{"selected":[]}`. When it abstains, NOTHING is injected — the v2
+  static "core slot" dump is gone, by design.
+- **Durable-fact extraction** (`src/write.ts`): tiered transcript rendering
+  (user rules > root causes > tool evidence) inside a hard budget with an
+  explicit truncation marker, vector-assisted "what is already stored" context,
+  an explicit forbidden list (status journals, commit hashes, verification
+  logs), and deterministic guards: secret redaction, pollution filter,
+  same-batch and store-wide semantic dedup.
+- **Verified `/dream`** (`src/dream.ts`, `memory_dream` tool, `/dream` command):
+  five phases — deterministic audit, chunked id-preserving LLM gardening
+  (KEEP/ARCHIVE/RESCOPE/COMPRESS, anti-wipe), semantic cluster merge, tier
+  calibration + structured `SUMMARY.md`, integrity check. Status journals and
+  commit-hash notes are archived (never deleted), timeless rules are protected.
+- **Secret redaction** (`src/redact.ts`, ported from oh-my-pi): `sk-`, `ghp_`,
+  `Bearer`, `AIza`, AWS keys, PEM private keys, JWTs and long hex tokens are
+  scrubbed before any memory is persisted or re-injected.
+
 ## Features
 
 - Local JSON storage with file locking, **zero external database**
@@ -198,6 +231,88 @@ everything.
 | `OPENCODE_MEMORY_AUTO` | off | `1` enables DREAM auto-consolidation after session idle. Off by default: automatic consolidation produces many process-journal entries (`category=status` progress snapshots) that are rarely useful for future sessions and crowd out relevant retrievals. |
 | `OPENCODE_MEMORY_GC_CHILD_AGE_MS` | 600000 | Min age of an orphan child session before auto-removal. |
 | `OPENCODE_MEMORY_INPROGRESS_TIMEOUT_MS` | 600000 | Expiry of the `inProgress` marker (crash recovery). |
+
+### Embedding providers (v3.1): two backends, one switch
+
+Dense recall can be served by a cloud OpenAI-compatible endpoint **or** a local
+Ollama instance. Both are configured side by side and the active one is chosen
+with a single field, `embeddingProvider`:
+
+    {
+      "plugin": {
+        "opencode-memory": {
+          "options": {
+            "embeddingProvider": "opencode-go",
+            "embeddingFallback": "local-ollama"
+          }
+        }
+      }
+    }
+
+| profile | transport | model | dim | auth |
+| --- | --- | --- | --- | --- |
+| `opencode-go` | OpenAI-compatible `POST .../openai/v1/embeddings` | `gemini-embedding-2` | 3072 | OAuth token read read-only from OpenCode's `opencode.db` (`credential.integration_id = 'opencode'`, `.access`) |
+| `local-ollama` | Ollama `POST /api/embed` | `qwen3-embedding:0.6b` | 1024 | none (`keep_alive: "2m"`, optional `numGpu`) |
+| `off` | - | - | - | dense embeddings disabled; lexical FTS5/BM25 + rerank only |
+
+- **Default is `local-ollama`** (offline-safe). Name `opencode-go` in
+  `embeddingProfiles` or set `embeddingProvider` to opt into the cloud model.
+- **`embeddingFallback`** (optional) is used automatically when the active
+  provider times out, errors, or returns no vectors - e.g. `"opencode-go"` ->
+  `"local-ollama"`, or `"off"` to fall back to lexical-only. The live recall
+  query keeps its 1500-2500 ms budget: the primary gets ~60% of it and the
+  fallback the remainder.
+- **Profiles are overridable** with `embeddingProfiles`, merged as a map on top
+  of the built-ins (partial objects are merged, so only the fields you change
+  are needed):
+
+      "embeddingProfiles": {
+        "opencode-go": {
+          "dbPath": "/home/me/.local/share/opencode/opencode.db",
+          "auth": "opencode-oauth"
+        },
+        "local-ollama": { "url": "http://127.0.0.1:11434", "numGpu": 999, "keepAlive": "5m" },
+        "my-bearer-endpoint": {
+          "type": "openai",
+          "url": "https://example.invalid/v1/embeddings",
+          "model": "text-embedding-3-large",
+          "auth": "bearer",
+          "apiKeyEnv": "MY_EMBEDDING_KEY"
+        }
+      }
+
+  Profile fields: `type` (`"openai"` | `"ollama"`), `url`, `model`, `auth`
+  (`"opencode-oauth"` | `"bearer"` | `"none"`), `apiKey`, `apiKeyEnv`,
+  `dbPath`, `keepAlive`, `numGpu`, `headers`.
+- **Switching is dimension-safe.** Cache entries are keyed
+  `<profile>:<model>:<sha256(text)>` and each profile owns its own cache file
+  (`embeddings.<profile>.json`), so 3072-d `gemini-embedding-2` vectors and
+  1024-d `qwen3-embedding:0.6b` vectors never collide, mix or get compared;
+  `cosineSimilarity` returns `0` for vectors of different width.
+- **The OpenAI route sends a browser `User-Agent`.** Cloudflare fronts
+  `opencode.ai` and rejects the default runtime UA with HTTP 1010; the token is
+  read from the local SQLite store (60 s memory cache, re-read once on 401) and
+  is never logged.
+- **Backward compatible.** `embeddingUrl` / `embeddingModel` (plugin options or
+  `OPENCODE_MEMORY_EMBEDDING_URL` / `OPENCODE_MEMORY_EMBEDDING_MODEL`) still
+  work exactly as before: they override the `local-ollama` profile.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `OPENCODE_MEMORY_EMBEDDING_PROVIDER` | `local-ollama` | Active profile name (`opencode-go`, `local-ollama`, `off`, or a custom profile). |
+| `OPENCODE_MEMORY_EMBEDDING_FALLBACK` | - | Fallback profile name (or `off`). Ignored when unknown or equal to the active one. |
+| `OPENCODE_MEMORY_EMBEDDING_PROFILES` | - | JSON object with profile overrides (same shape as the plugin option). |
+| `OPENCODE_MEMORY_EMBEDDING_URL` | `http://127.0.0.1:11434/api/embed` | Legacy: overrides the `local-ollama` URL. |
+| `OPENCODE_MEMORY_EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | Legacy: overrides the `local-ollama` model. |
+| `OPENCODE_DB_PATH` | `~/.local/share/opencode/opencode.db` | OpenCode SQLite store used for the `opencode-go` OAuth token. |
+
+`memory_inspect` (`show: "stats"`) and the plugin load log always report the
+live backend, e.g. `Embeddings: opencode-go (openai, gemini-embedding-2) |
+fallback local-ollama` - so you can verify which embedder is active without
+reading any credential.
+
+The benchmark this design was tuned against is published in
+[`docs/BENCHMARK_v3.md`](docs/BENCHMARK_v3.md).
 
 ### `category=status` scope downgrade
 

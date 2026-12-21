@@ -40,6 +40,13 @@ export const CONFIG = {
   sweepBatch: Number(process.env.OPENCODE_MEMORY_SWEEP_BATCH ?? 8),
   gcChildAgeMs: Number(process.env.OPENCODE_MEMORY_GC_CHILD_AGE_MS ?? 10 * 60 * 1000),
   inProgressTimeoutMs: Number(process.env.OPENCODE_MEMORY_INPROGRESS_TIMEOUT_MS ?? 10 * 60 * 1000),
+  // v3 recall: the abstain-capable reranker is ON by default (precision-first
+  // retrieval is the whole point of v3; `OPENCODE_MEMORY_RERANK=0` restores the
+  // deterministic-only path).
+  recallRerank: process.env.OPENCODE_MEMORY_RERANK !== "0",
+  // Turns shorter than this carry no durable question ("推", "整理一下仓库"):
+  // no memory lookup happens at all, which keeps live-state commands silent.
+  minSubstantiveChars: Number(process.env.OPENCODE_MEMORY_MIN_SUBSTANTIVE ?? 18),
   // Hybrid retrieval: optional semantic reranking stage. Off by default;
   // when enabled it reranks the lexical candidate window through a headless
   // LLM call, cached per query and bounded by a timeout that falls back to
@@ -47,12 +54,13 @@ export const CONFIG = {
   // abstention surfaces nothing beyond the core slot.
   rerank: process.env.OPENCODE_MEMORY_RERANK === "1",
   rerankCandidates: Number(process.env.OPENCODE_MEMORY_RERANK_CANDIDATES ?? 30),
-  // Measured live: a 6-candidate semantic rerank against a real provider takes
-  // well over 4s, and the old 4000ms default silently degraded every rerank to
-  // the lexical fallback. 8000ms keeps the fail-safe bounded without making
-  // the fallback the normal path.
-  rerankTimeoutMs: Number(process.env.OPENCODE_MEMORY_RERANK_TIMEOUT_MS ?? 8000),
-  rerankCacheMs: Number(process.env.OPENCODE_MEMORY_RERANK_CACHE_MS ?? 60 * 1000),
+  // Hard deadline for ONE recall-path LLM call. A stalled provider must never
+  // hold a chat turn: 5000ms leaves room for a real rerank while keeping the
+  // context hook under its outer guard (hookTimeoutMs, default 6500ms).
+  rerankTimeoutMs: Number(process.env.OPENCODE_MEMORY_RERANK_TIMEOUT_MS ?? 5000),
+  // In-memory recall-LLM response cache TTL (H4): repeated/similar turns reuse
+  // the same rerank decision instead of paying for another call.
+  rerankCacheMs: Number(process.env.OPENCODE_MEMORY_RERANK_CACHE_MS ?? 5 * 60 * 1000),
   coreSlot: Number(process.env.OPENCODE_MEMORY_CORE_SLOT ?? 3),
   // Surface exposure bookkeeping is persisted at most once per entry per
   // interval to avoid IO on every prompt. Exposure never refreshes recency.
@@ -85,3 +93,459 @@ export const LOCK_FILE = path.join(DATA_DIR, ".lock")
 // added by future OpenCode versions or other plugins) would stay enabled in
 // the untrusted-child session. See tests/containment.test.ts.
 export const SESSION_TOOLS_DENY_ALL: Record<string, boolean> = { "*": false }
+
+// ---------------------------------------------------------------------------
+// v3 plugin options (opencode.json `options` block) + path aliases
+// ---------------------------------------------------------------------------
+
+export type PluginOptions = {
+  auto?: boolean
+  rerank?: boolean
+  dreamModel?: string
+  rerankModel?: string
+  embeddingUrl?: string
+  embeddingModel?: string
+  /** v3.1: "opencode-go" | "local-ollama" | "off" | a custom profile name. */
+  embeddingProvider?: string
+  /** v3.1: partial overrides merged over the built-in profiles. */
+  embeddingProfiles?: Record<string, unknown> | string
+  /** v3.1: profile used when the active one fails ("local-ollama" / "off"). */
+  embeddingFallback?: string
+  pathAliases?: Record<string, string> | string
+  maxChars?: number
+  minSubstantiveChars?: number
+  rerankTimeoutMs?: number
+  hookTimeoutMs?: number
+  embeddingTimeoutMs?: number
+  syncEmbedBudget?: number
+  syncEmbedAll?: boolean
+  recallSubagents?: boolean
+}
+
+function asBool(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value
+  if (value === "1" || value === "true") return true
+  if (value === "0" || value === "false") return false
+  return undefined
+}
+
+/** Normalise the raw `ctx.options` object into typed plugin options. */
+export function parsePluginOptions(raw: unknown): PluginOptions {
+  if (!raw || typeof raw !== "object") return {}
+  const source = raw as Record<string, unknown>
+  const out: PluginOptions = {}
+  const auto = asBool(source.auto)
+  if (auto !== undefined) out.auto = auto
+  const rerank = asBool(source.rerank)
+  if (rerank !== undefined) out.rerank = rerank
+  for (const key of ["dreamModel", "rerankModel", "embeddingUrl", "embeddingModel"] as const) {
+    const value = source[key]
+    if (typeof value === "string" && value.trim()) out[key] = value.trim()
+  }
+  for (const key of ["embeddingProvider", "embeddingFallback"] as const) {
+    const value = source[key]
+    if (typeof value === "string" && value.trim()) out[key] = value.trim()
+  }
+  const profiles = source.embeddingProfiles
+  if (typeof profiles === "string" && profiles.trim()) out.embeddingProfiles = profiles.trim()
+  else if (profiles && typeof profiles === "object" && !Array.isArray(profiles)) {
+    out.embeddingProfiles = { ...(profiles as Record<string, unknown>) }
+  }
+  for (const key of [
+    "maxChars",
+    "minSubstantiveChars",
+    "rerankTimeoutMs",
+    "hookTimeoutMs",
+    "embeddingTimeoutMs",
+    "syncEmbedBudget",
+  ] as const) {
+    const value = source[key]
+    if (typeof value === "number" && Number.isFinite(value)) out[key] = value
+  }
+  for (const key of ["syncEmbedAll", "recallSubagents"] as const) {
+    const value = asBool(source[key])
+    if (value !== undefined) out[key] = value
+  }
+  const aliases = source.pathAliases
+  if (typeof aliases === "string") out.pathAliases = aliases
+  else if (aliases && typeof aliases === "object") {
+    const map: Record<string, string> = {}
+    for (const [from, to] of Object.entries(aliases as Record<string, unknown>)) {
+      if (typeof to === "string") map[from] = to
+    }
+    if (Object.keys(map).length) out.pathAliases = map
+  }
+  return out
+}
+
+/**
+ * Merge path aliases: the env var is the operator override, the plugin option
+ * travels with the config. Always include the built-in `/home/<user>/projects`
+ * -> `/dat/projects` rule (canonicalizeDir applies it even when this object is
+ * empty, this just makes the effective config inspectable).
+ */
+export function resolvePathAliases(options?: PluginOptions, env: Record<string, string | undefined> = process.env): Record<string, string> {
+  const fromOptions = options?.pathAliases
+  const base: Record<string, string> =
+    typeof fromOptions === "string"
+      ? parseAliasString(fromOptions)
+      : fromOptions && typeof fromOptions === "object"
+        ? { ...fromOptions }
+        : {}
+  const fromEnv = parseAliasString(env.OPENCODE_MEMORY_PATH_ALIASES ?? "")
+  return { ...base, ...fromEnv }
+}
+
+function parseAliasString(raw: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  const text = String(raw ?? "").trim()
+  if (!text) return out
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>
+      for (const [from, to] of Object.entries(parsed)) if (typeof to === "string") out[from] = to
+      return out
+    } catch {
+      return out
+    }
+  }
+  for (const pair of text.split(/[;,]+/)) {
+    const idx = pair.indexOf("=")
+    if (idx <= 0) continue
+    const from = pair.slice(0, idx).trim()
+    const to = pair.slice(idx + 1).trim()
+    if (from && to) out[from] = to
+  }
+  return out
+}
+
+
+// ---------------------------------------------------------------------------
+// Unified runtime configuration (defect #4: zero dead plugin options)
+//
+// ONE resolution point: built-in defaults -> environment variables ->
+// opencode.json plugin options. Every consumer (index/recall/write/dream/acp/
+// embed/scope) receives THIS object, so no option can be silently ignored.
+// Precedence: an explicit plugin option wins over the env default EXCEPT for
+// dreamModel/pathAliases, where the env var is the operator override.
+// ---------------------------------------------------------------------------
+
+export type RuntimeConfig = {
+  off: boolean
+  auto: boolean
+  debug: boolean
+  delayMs: number
+  maxEntries: number
+  maxFacts: number
+  maxChars: number
+  acpMaxChars: number
+  acpCoreSlot: number
+  maxUnusedDays: number
+  archiveRetentionDays: number
+  archiveCap: number
+  dreamModel?: string
+  rerankModel?: string
+  transcriptChars: number
+  sweepIntervalMs: number
+  sweepStartMs: number
+  sweepBatch: number
+  gcChildAgeMs: number
+  inProgressTimeoutMs: number
+  /** v3 recall: the abstain-capable LLM reranker is enabled. */
+  recallRerank: boolean
+  /** Legacy v2 semantic reranker flag. */
+  rerank: boolean
+  rerankCandidates: number
+  rerankTimeoutMs: number
+  rerankCacheMs: number
+  coreSlot: number
+  surfaceRefreshMs: number
+  minSubstantiveChars: number
+  embeddingUrl: string
+  embeddingModel: string
+  /** v3.1: active dense-embedding provider ("opencode-go" | "local-ollama" | "off" | custom). */
+  embeddingProvider: string
+  /** v3.1: built-in profiles merged with the user's opencode.json overrides. */
+  embeddingProfiles: Record<string, EmbeddingProfile>
+  /** v3.1: optional fallback profile name ("local-ollama" / "off" / custom). */
+  embeddingFallback?: string
+  pathAliases: Record<string, string>
+  /** Outer deadline for the whole context/ACP recall injection. */
+  hookTimeoutMs: number
+  /** Deadline for the live query embedding. */
+  embedTimeoutMs: number
+  /** Uncached store entries embedded synchronously during a live hook. */
+  syncEmbedBudget: number
+  /** Embed the whole candidate pool synchronously (pre-cached benchmark). */
+  syncEmbedAll: boolean
+  /** Recall for native subagent child sessions (off by default). */
+  recallSubagents: boolean
+}
+
+function num(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback
+}
+
+function envNum(env: Record<string, string | undefined>, key: string, fallback: number): number {
+  const raw = env[key]
+  if (raw === undefined || raw === "") return fallback
+  const value = Number(raw)
+  return Number.isFinite(value) ? value : fallback
+}
+
+function boolEnv(env: Record<string, string | undefined>, key: string, fallback: boolean): boolean {
+  const raw = env[key]
+  if (raw === undefined || raw === "") return fallback
+  if (raw === "1" || raw === "true") return true
+  if (raw === "0" || raw === "false") return false
+  return fallback
+}
+
+export const DEFAULT_EMBEDDING_URL = "http://127.0.0.1:11434/api/embed"
+export const DEFAULT_EMBEDDING_MODEL = "qwen3-embedding:0.6b"
+
+// ---------------------------------------------------------------------------
+// Embedding profiles (v3.1)
+//
+// TWO providers can be configured side by side and switched with ONE field:
+//
+//   { "options": { "embeddingProvider": "opencode-go",
+//                  "embeddingFallback": "local-ollama" } }
+//
+// Built-in profiles:
+//   opencode-go   OpenAI-compatible /embeddings (gemini-embedding-2, 3072-d),
+//                 authenticated with the OAuth token OpenCode already stores in
+//                 ~/.local/share/opencode/opencode.db.
+//   local-ollama  Ollama /api/embed (qwen3-embedding:0.6b, 1024-d, keep_alive 2m).
+// embeddingProvider may also be "off": dense embeddings disabled, lexical
+// FTS5/BM25 + rerank only. Default is the SAFE local provider.
+// ---------------------------------------------------------------------------
+
+export type EmbeddingTransport = "openai" | "ollama"
+
+export interface EmbeddingProfile {
+  type: EmbeddingTransport
+  url: string
+  model: string
+  auth?: "opencode-oauth" | "none" | "bearer"
+  apiKey?: string
+  apiKeyEnv?: string
+  dbPath?: string
+  keepAlive?: string
+  numGpu?: number
+  headers?: Record<string, string>
+}
+
+export const EMBEDDING_PROVIDER_ENV = "OPENCODE_MEMORY_EMBEDDING_PROVIDER"
+export const EMBEDDING_FALLBACK_ENV = "OPENCODE_MEMORY_EMBEDDING_FALLBACK"
+export const EMBEDDING_PROFILES_ENV = "OPENCODE_MEMORY_EMBEDDING_PROFILES"
+export const EMBEDDING_OFF = "off"
+export const DEFAULT_EMBEDDING_PROVIDER = "local-ollama"
+
+export const BUILTIN_EMBEDDING_PROFILES: Record<string, EmbeddingProfile> = {
+  "opencode-go": {
+    type: "openai",
+    url: "https://opencode.ai/inference/go/openai/v1/embeddings",
+    model: "gemini-embedding-2",
+    auth: "opencode-oauth",
+  },
+  "local-ollama": {
+    type: "ollama",
+    url: DEFAULT_EMBEDDING_URL,
+    model: DEFAULT_EMBEDDING_MODEL,
+    keepAlive: "2m",
+  },
+}
+
+function asEmbeddingTransport(value: unknown): EmbeddingTransport | undefined {
+  return value === "openai" || value === "ollama" ? value : undefined
+}
+
+function inferEmbeddingTransport(url: string): EmbeddingTransport {
+  return /\/api\/embed\b/i.test(url) || /:11434(\/|$)/.test(url) ? "ollama" : "openai"
+}
+
+function asHeaderMap(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const out: Record<string, string> = {}
+  for (const [name, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string") out[name] = v
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+/** One profile from a (partial) user object, merged over an optional built-in. */
+export function sanitizeEmbeddingProfile(raw: unknown, base?: EmbeddingProfile): EmbeddingProfile | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const src = raw as Record<string, unknown>
+  const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined)
+  const url = str(src.url) ?? base?.url
+  const model = str(src.model) ?? base?.model
+  if (!url || !model) return undefined
+  const type = asEmbeddingTransport(src.type) ?? base?.type ?? inferEmbeddingTransport(url)
+  const profile: EmbeddingProfile = { type, url, model }
+  const auth = str(src.auth)
+  if (auth === "opencode-oauth" || auth === "none" || auth === "bearer") profile.auth = auth
+  else if (!auth && base?.auth) profile.auth = base.auth
+  const apiKey = str(src.apiKey) ?? base?.apiKey
+  if (apiKey) profile.apiKey = apiKey
+  const apiKeyEnv = str(src.apiKeyEnv) ?? base?.apiKeyEnv
+  if (apiKeyEnv) profile.apiKeyEnv = apiKeyEnv
+  const dbPath = str(src.dbPath) ?? base?.dbPath
+  if (dbPath) profile.dbPath = dbPath
+  const keepAlive = str(src.keepAlive) ?? base?.keepAlive
+  if (keepAlive) profile.keepAlive = keepAlive
+  const numGpu =
+    typeof src.numGpu === "number" && Number.isFinite(src.numGpu) ? src.numGpu : base?.numGpu
+  if (numGpu !== undefined) profile.numGpu = numGpu
+  const headers = asHeaderMap(src.headers) ?? base?.headers
+  if (headers) profile.headers = headers
+  return profile
+}
+
+/** Accept an object map or its JSON spelling (env var friendly). */
+function parseProfileMap(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw === "string") {
+    const text = raw.trim()
+    if (!text) return undefined
+    try {
+      const parsed = JSON.parse(text) as unknown
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+    } catch {
+      return undefined
+    }
+    return undefined
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw as Record<string, unknown>
+  return undefined
+}
+
+/**
+ * Merge user profiles over the built-ins. Legacy embeddingUrl/embeddingModel
+ * (no embeddingProvider) keep overriding the local-ollama profile, exactly as
+ * they did before profiles existed.
+ */
+export function resolveEmbeddingProfiles(input: {
+  profiles?: unknown
+  legacyUrl?: string
+  legacyModel?: string
+}): { profiles: Record<string, EmbeddingProfile>; userConfigured: string[] } {
+  const profiles: Record<string, EmbeddingProfile> = {}
+  for (const [name, builtin] of Object.entries(BUILTIN_EMBEDDING_PROFILES)) profiles[name] = { ...builtin }
+  const legacyUrl = String(input.legacyUrl ?? "").trim()
+  const legacyModel = String(input.legacyModel ?? "").trim()
+  if (legacyUrl || legacyModel) {
+    const ollama =
+      profiles["local-ollama"] ?? { type: "ollama" as EmbeddingTransport, url: DEFAULT_EMBEDDING_URL, model: DEFAULT_EMBEDDING_MODEL }
+    profiles["local-ollama"] = { ...ollama, url: legacyUrl || ollama.url, model: legacyModel || ollama.model }
+  }
+  const map = parseProfileMap(input.profiles)
+  const userConfigured: string[] = []
+  if (map) {
+    for (const [name, raw] of Object.entries(map)) {
+      const key = String(name).trim()
+      if (!key) continue
+      const merged = sanitizeEmbeddingProfile(raw, profiles[key])
+      if (merged) {
+        profiles[key] = merged
+        userConfigured.push(key)
+      }
+    }
+  }
+  return { profiles, userConfigured }
+}
+
+/** Only a known profile name (or "off") that differs from the active one. */
+export function resolveEmbeddingFallback(
+  raw: string | undefined,
+  profiles: Record<string, EmbeddingProfile>,
+  active: string,
+): string | undefined {
+  const name = String(raw ?? "").trim()
+  if (!name || name === active) return undefined
+  if (name === EMBEDDING_OFF) return EMBEDDING_OFF
+  return profiles[name] ? name : undefined
+}
+
+/** Resolve the ONE runtime configuration used by the whole plugin. */
+export function resolveRuntimeConfig(
+  options: PluginOptions = {},
+  env: Record<string, string | undefined> = process.env,
+): RuntimeConfig {
+  const dreamModel = String(env.OPENCODE_MEMORY_DREAM_MODEL ?? "").trim() || options.dreamModel
+  const rerankModel = String(env.OPENCODE_MEMORY_RERANK_MODEL ?? "").trim() || options.rerankModel
+
+  // ---- v3.1 embedding provider / profiles / fallback ----------------------
+  const envEmbeddingUrl = String(env.OPENCODE_MEMORY_EMBEDDING_URL ?? "").trim()
+  const envEmbeddingModel = String(env.OPENCODE_MEMORY_EMBEDDING_MODEL ?? "").trim()
+  const legacyUrl = envEmbeddingUrl || options.embeddingUrl
+  const legacyModel = envEmbeddingModel || options.embeddingModel
+  const embedding = resolveEmbeddingProfiles({
+    profiles: options.embeddingProfiles ?? env[EMBEDDING_PROFILES_ENV],
+    legacyUrl,
+    legacyModel,
+  })
+  const explicitProvider =
+    String(env[EMBEDDING_PROVIDER_ENV] ?? "").trim() || String(options.embeddingProvider ?? "").trim()
+  // Safe default: the local Ollama provider. Writing an opencode-go profile in
+  // the config (or setting OPENCODE_MEMORY_EMBEDDING_PROVIDER) opts into the
+  // cloud provider explicitly.
+  const defaultProvider = embedding.userConfigured.includes("opencode-go")
+    ? "opencode-go"
+    : DEFAULT_EMBEDDING_PROVIDER
+  const embeddingProvider = explicitProvider || defaultProvider
+  const embeddingFallback = resolveEmbeddingFallback(
+    String(env[EMBEDDING_FALLBACK_ENV] ?? "").trim() || options.embeddingFallback,
+    embedding.profiles,
+    embeddingProvider,
+  )
+
+  return {
+    off: CONFIG.off,
+    auto: options.auto ?? boolEnv(env, "OPENCODE_MEMORY_AUTO", CONFIG.auto),
+    debug: CONFIG.debug,
+    delayMs: envNum(env, "OPENCODE_MEMORY_DELAY_MS", CONFIG.delayMs),
+    maxEntries: envNum(env, "OPENCODE_MEMORY_MAX_ENTRIES", CONFIG.maxEntries),
+    maxFacts: envNum(env, "OPENCODE_MEMORY_MAX_FACTS", CONFIG.maxFacts),
+    maxChars: Math.max(80, num(options.maxChars, envNum(env, "OPENCODE_MEMORY_MAX_CHARS", CONFIG.maxChars))),
+    acpMaxChars: envNum(env, "OPENCODE_MEMORY_ACP_MAX_CHARS", CONFIG.acpMaxChars),
+    acpCoreSlot: envNum(env, "OPENCODE_MEMORY_ACP_CORE_SLOT", CONFIG.acpCoreSlot),
+    maxUnusedDays: envNum(env, "OPENCODE_MEMORY_MAX_UNUSED_DAYS", CONFIG.maxUnusedDays),
+    archiveRetentionDays: envNum(env, "OPENCODE_MEMORY_ARCHIVE_RETENTION_DAYS", CONFIG.archiveRetentionDays),
+    archiveCap: envNum(env, "OPENCODE_MEMORY_ARCHIVE_CAP", CONFIG.archiveCap),
+    dreamModel,
+    rerankModel,
+    transcriptChars: envNum(env, "OPENCODE_MEMORY_TRANSCRIPT_CHARS", CONFIG.transcriptChars),
+    sweepIntervalMs: envNum(env, "OPENCODE_MEMORY_SWEEP_MS", CONFIG.sweepIntervalMs),
+    sweepStartMs: envNum(env, "OPENCODE_MEMORY_SWEEP_START_MS", CONFIG.sweepStartMs),
+    sweepBatch: envNum(env, "OPENCODE_MEMORY_SWEEP_BATCH", CONFIG.sweepBatch),
+    gcChildAgeMs: envNum(env, "OPENCODE_MEMORY_GC_CHILD_AGE_MS", CONFIG.gcChildAgeMs),
+    inProgressTimeoutMs: envNum(env, "OPENCODE_MEMORY_INPROGRESS_TIMEOUT_MS", CONFIG.inProgressTimeoutMs),
+    // Plugin option rerank wins; otherwise the env default (ON unless "0").
+    recallRerank: options.rerank ?? boolEnv(env, "OPENCODE_MEMORY_RERANK", CONFIG.recallRerank),
+    rerank: boolEnv(env, "OPENCODE_MEMORY_RERANK", CONFIG.rerank),
+    rerankCandidates: envNum(env, "OPENCODE_MEMORY_RERANK_CANDIDATES", CONFIG.rerankCandidates),
+    rerankTimeoutMs: Math.max(0, num(options.rerankTimeoutMs, envNum(env, "OPENCODE_MEMORY_RERANK_TIMEOUT_MS", CONFIG.rerankTimeoutMs))),
+    rerankCacheMs: Math.max(0, envNum(env, "OPENCODE_MEMORY_RERANK_CACHE_MS", CONFIG.rerankCacheMs)),
+    coreSlot: envNum(env, "OPENCODE_MEMORY_CORE_SLOT", CONFIG.coreSlot),
+    surfaceRefreshMs: envNum(env, "OPENCODE_MEMORY_SURFACE_REFRESH_MS", CONFIG.surfaceRefreshMs),
+    minSubstantiveChars: Math.max(
+      0,
+      num(options.minSubstantiveChars, envNum(env, "OPENCODE_MEMORY_MIN_SUBSTANTIVE", CONFIG.minSubstantiveChars)),
+    ),
+    embeddingUrl: legacyUrl || DEFAULT_EMBEDDING_URL,
+    embeddingModel: legacyModel || DEFAULT_EMBEDDING_MODEL,
+    embeddingProvider,
+    embeddingProfiles: embedding.profiles,
+    embeddingFallback,
+    pathAliases: resolvePathAliases(options, env),
+    hookTimeoutMs: Math.max(1000, num(options.hookTimeoutMs, envNum(env, "OPENCODE_MEMORY_HOOK_TIMEOUT_MS", 6500))),
+    embedTimeoutMs: Math.max(0, num(options.embeddingTimeoutMs, envNum(env, "OPENCODE_MEMORY_EMBED_TIMEOUT_MS", 1500))),
+    syncEmbedBudget: Math.max(
+      0,
+      num(options.syncEmbedBudget, envNum(env, "OPENCODE_MEMORY_SYNC_EMBED_BUDGET", 4)),
+    ),
+    syncEmbedAll: options.syncEmbedAll ?? boolEnv(env, "OPENCODE_MEMORY_SYNC_EMBED_ALL", false),
+    recallSubagents: options.recallSubagents ?? boolEnv(env, "OPENCODE_MEMORY_RECALL_SUBAGENTS", false),
+  }
+}

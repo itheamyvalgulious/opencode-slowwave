@@ -51,7 +51,18 @@ import {
   type ModelRef,
   type RankedMemory,
 } from "./core.ts"
-import { CONFIG, CONSOLIDATION_TITLE, RERANK_TITLE } from "./config.ts"
+import {
+  CONSOLIDATION_TITLE,
+  parsePluginOptions,
+  RERANK_TITLE,
+  resolveRuntimeConfig,
+  type PluginOptions,
+  type RuntimeConfig,
+} from "./config.ts"
+import { createProfiledEmbedder, type Embedder } from "./embed.ts"
+import { recallMemories } from "./recall.ts"
+import { canonicalizeDir } from "./scope.ts"
+import { dreamStore, mergeDreamResult, snapshotEntries } from "./dream.ts"
 import {
   createFirstTurnInjector,
   dreamDecision,
@@ -60,6 +71,7 @@ import {
 } from "./acp.ts"
 import { rerankCandidates } from "./rerank.ts"
 import { getState, getStore, mergeInjectedSessions, saveState, withLock, writeStore, type State } from "./store.ts"
+import { withTimeout, withTimeoutOr } from "./timeout.ts"
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -73,6 +85,22 @@ function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
+/**
+ * Summary text is only returned when the caller explicitly asked for it
+ * (defect #5: memory_read used to prepend the whole SUMMARY.md to every reply).
+ * The excerpt is cut at a paragraph/sentence boundary, never mid-word.
+ */
+function clipSummary(text: string, max = 2400): string {
+  const body = String(text ?? "").trim()
+  if (body.length <= max) return body
+  const window = body.slice(0, max)
+  const cut = Math.max(window.lastIndexOf(String.fromCharCode(10)), window.lastIndexOf(". "))
+  const head = cut > max * 0.5 ? window.slice(0, cut) : window
+  return head.trim() + " …"
+}
+
+const SUMMARY_INTENT_RE = /summary|summaries|overview|摘要|总结|概览/i
+
 type LogLevel = "debug" | "info" | "warn" | "error"
 
 function log(
@@ -80,7 +108,7 @@ function log(
   message: string,
   extra?: Record<string, unknown>,
 ): void {
-  if (level === "debug" && !CONFIG.debug) return
+  if (level === "debug" && !runtimeConfig.debug) return
   const prefix = "[opencode-memory]"
   const extraStr = extra ? ` ${JSON.stringify(extra)}` : ""
   if (level === "error") {
@@ -104,6 +132,21 @@ const debounces = new Map<string, ReturnType<typeof setTimeout>>()
 let ctxRef: PluginContext | undefined = undefined
 /** DREAM-only model, configured via OPENCODE_MEMORY_DREAM_MODEL / options.dreamModel. */
 let dreamModel: ModelRef | undefined = undefined
+/** v3 plugin options (opencode.json `options`) merged with env defaults. */
+let pluginOptions: PluginOptions = {}
+/**
+ * ONE resolved runtime configuration (defaults + env + plugin options). Every
+ * consumer reads this object, so an option in opencode.json can never be a
+ * dead letter (defect #4).
+ */
+let runtimeConfig: RuntimeConfig = resolveRuntimeConfig()
+/**
+ * Dense embedder: the active embedding profile (opencode-go / local-ollama /
+ * custom / off), with optional automatic fallback. Undefined = lexical only.
+ */
+let embedder: Embedder | undefined = undefined
+/** Canonical project-path aliases (env wins over plugin options). */
+let pathAliases: Record<string, string> = runtimeConfig.pathAliases
 
 // ---------------------------------------------------------------------------
 // Session info cache (directory / parentID / providerID)
@@ -147,9 +190,9 @@ async function getSessionInfo(sessionID: string): Promise<SessionInfo | undefine
 
 function pruneOptions() {
   return {
-    maxUnusedDays: CONFIG.maxUnusedDays,
-    archiveRetentionDays: CONFIG.archiveRetentionDays,
-    archiveCap: CONFIG.archiveCap,
+    maxUnusedDays: runtimeConfig.maxUnusedDays,
+    archiveRetentionDays: runtimeConfig.archiveRetentionDays,
+    archiveCap: runtimeConfig.archiveCap,
   }
 }
 
@@ -236,8 +279,8 @@ async function pump() {
 }
 
 function scheduleConsolidation(sessionID: string) {
-  if (CONFIG.off) return
-  if (!CONFIG.auto) return // 自动记忆默认关闭,只保留 memory_* 显式写入
+  if (runtimeConfig.off) return
+  if (!runtimeConfig.auto) return // 自动记忆默认关闭,只保留 memory_* 显式写入
   if (consolidationIDs.has(sessionID)) return
   // Subagent sessions never consolidate (checked at schedule time so no timer
   // is armed at all; consolidate() re-checks as the authoritative gate).
@@ -263,7 +306,7 @@ function armConsolidation(sessionID: string) {
   const timer = setTimeout(() => {
     debounces.delete(sessionID)
     enqueue(sessionID)
-  }, CONFIG.delayMs)
+  }, runtimeConfig.delayMs)
   debounces.set(sessionID, timer)
 }
 
@@ -297,7 +340,12 @@ async function consolidate(sessionID: string): Promise<void> {
     log("debug", "consolidation skipped: session not found", { sessionID })
     return
   }
-  const directory: string | undefined = info?.directory ?? session?.location?.directory
+  const rawDirectory: string | undefined = info?.directory ?? session?.location?.directory
+  // CRITICAL #1: auto-DREAM must also see the canonical project identity, or
+  // it gardens a different (empty) project than the tools that wrote the facts.
+  const directory = rawDirectory
+    ? canonicalizeDir(rawDirectory, { pathAliases: runtimeConfig.pathAliases })
+    : undefined
   log("debug", "sessionInfo result", {
     sessionID,
     ok: !!session,
@@ -370,7 +418,7 @@ async function consolidate(sessionID: string): Promise<void> {
   // progress (and not stale), skip.
   const ip = state.inProgress?.[sessionID]
   if (ip) {
-    if (now() - ip.startedAt < CONFIG.inProgressTimeoutMs) {
+    if (now() - ip.startedAt < runtimeConfig.inProgressTimeoutMs) {
       log("debug", "consolidation skipped: already in progress", { sessionID })
       return
     }
@@ -389,7 +437,7 @@ async function consolidate(sessionID: string): Promise<void> {
       return `${role}: ${text}`
     })
     .join("\n\n")
-    .slice(-CONFIG.transcriptChars)
+    .slice(-runtimeConfig.transcriptChars)
 
   const messageIDs = messages
     .filter((m: any) => m.id)
@@ -397,7 +445,7 @@ async function consolidate(sessionID: string): Promise<void> {
     .slice(-20)
 
   const store = await getStore()
-  const visible = consolidationEntries(store, directory)
+  const visible = consolidationEntries(store, directory, runtimeConfig.pathAliases)
   const entriesBlock =
     visible.length === 0
       ? "(none)"
@@ -489,7 +537,7 @@ ${transcript}
         sessionID,
         messageIDs,
       })
-      prune(fresh, now(), CONFIG.maxEntries, pruneOptions())
+      prune(fresh, now(), runtimeConfig.maxEntries, pruneOptions())
       await writeStore(fresh)
     })
 
@@ -518,7 +566,7 @@ async function gcConsolidationChildren() {
 }
 
 async function sweep() {
-  if (CONFIG.off) return
+  if (runtimeConfig.off) return
   await gcConsolidationChildren()
   try {
     // v2: no session.list available from the plugin context.
@@ -536,6 +584,12 @@ async function sweep() {
 // ---------------------------------------------------------------------------
 
 const lastSurface = new Map<string, RankedMemory[]>()
+
+// H4: auxiliary generations (session title, compaction summary) share the
+// session's hook identity but are not agent turns. Recalling memories for them
+// is pure token overhead, so the corresponding hooks mark the session and the
+// recall pass skips it for a short window.
+const auxRecallUntil = new Map<string, number>()
 
 async function sessionTopicQuery(
   sessionID: string,
@@ -564,8 +618,8 @@ async function rerankCandidatesSafe(
     query,
     candidates,
     {
-      timeoutMs: CONFIG.rerankTimeoutMs,
-      cacheMs: CONFIG.rerankCacheMs,
+      timeoutMs: runtimeConfig.rerankTimeoutMs,
+      cacheMs: runtimeConfig.rerankCacheMs,
       log,
     },
   )
@@ -579,10 +633,10 @@ async function markSurfaced(ids: string[], t = now()) {
       const s = await getStore()
       const due = ids.some((id) => {
         const e = s.entries.find((x) => x.id === id)
-        return !!e && t - (e.lastUsed ?? 0) >= CONFIG.surfaceRefreshMs
+        return !!e && t - (e.lastUsed ?? 0) >= runtimeConfig.surfaceRefreshMs
       })
       if (!due) return
-      applySurfaceFeedback(s, ids, t, CONFIG.surfaceRefreshMs)
+      applySurfaceFeedback(s, ids, t, runtimeConfig.surfaceRefreshMs)
       await writeStore(s)
     })
   } catch (err) {
@@ -607,75 +661,217 @@ async function recordRecall(ids: string[]) {
   }
 }
 
+/**
+ * v3 SURFACE: one query-aware recall pass for the CURRENT user message.
+ *
+ * There is deliberately NO static core slot and NO summary dump here: if the
+ * reranker abstains, the hook injects nothing at all. That is what makes the
+ * injected block high-signal instead of "the same five core facts on every
+ * turn" (the v2.1.2 behaviour this replaces).
+ */
 async function buildMemoryBlock(
   sessionID: string,
   ctx: PluginContext,
+  options: { query?: string; maxChars?: number; isSubagent?: boolean } = {},
 ): Promise<string | undefined> {
   const store = await getStore()
 
-  let directory: string | undefined
+  let info: SessionInfo | undefined
   try {
-    const info = await ctx.session.get({ sessionID })
-    directory = info?.location?.directory
+    info = await getSessionInfo(sessionID)
   } catch {
-    directory = undefined
+    info = undefined
   }
-  const visible = readableEntries(store, directory)
-  if (visible.length === 0 && !store.summary.trim()) return undefined
-  const t = now()
+  // H4: a native subagent child turn is narrow tool work; injecting the
+  // parent's recalled context into every fan-out turn is noise. Explicitly
+  // opt in with recallSubagents (env/opencode.json) when that is wanted.
+  if (info?.parentID && !runtimeConfig.recallSubagents) {
+    log("debug", "recall skipped: subagent session", { sessionID })
+    return undefined
+  }
+  const directory = info?.directory
 
-  const query = await sessionTopicQuery(sessionID, ctx)
-  const ranked = retrieve(store, directory, query, t, {
-    excludeSensitivity: new Set(["local-only"]),
-    candidateCount: CONFIG.rerankCandidates,
+  const auxUntil = auxRecallUntil.get(sessionID)
+  if (auxUntil && auxUntil > now()) {
+    log("debug", "recall skipped: title/compaction generation", { sessionID })
+    return undefined
+  }
+
+  const query = options.query ?? (await sessionTopicQuery(sessionID, ctx))
+  if (!query.trim()) return undefined
+
+  // CRITICAL #2: the live hook never embeds the cold store. The query and at
+  // most syncEmbedBudget uncached entries are embedded synchronously; every
+  // other miss is queued for ONE debounced background warm-up.
+  const liveEmbed = embedder
+    ? (texts: string[]) =>
+        embedder!.embedForRecall(texts, {
+          timeoutMs: runtimeConfig.embedTimeoutMs,
+          syncBudget: runtimeConfig.syncEmbedBudget,
+          syncAll: runtimeConfig.syncEmbedAll,
+        })
+    : null
+
+  const recallStarted = Date.now()
+  const result = await recallMemories({
+    query,
+    directory,
+    entries: store.entries,
+    embed: liveEmbed,
+    // The rerank deadline is the TOTAL recall budget, not just the provider
+    // wait: whatever the embedding/lexical stages already spent is subtracted,
+    // so a stalled provider can never push the hook past ~5s.
+    callLLM: (req) =>
+      recallCallLLM({
+        ...req,
+        timeoutMs: Math.max(600, runtimeConfig.rerankTimeoutMs - (Date.now() - recallStarted)),
+      }),
+    opts: {
+      pathAliases: runtimeConfig.pathAliases,
+      maxChars: options.maxChars ?? runtimeConfig.maxChars,
+      minSubstantiveChars: runtimeConfig.minSubstantiveChars,
+      rerank: runtimeConfig.recallRerank,
+      embedTimeoutMs: runtimeConfig.embedTimeoutMs,
+      syncEmbedAll: runtimeConfig.syncEmbedAll,
+      now: now(),
+      log: (message, extra) => log("debug", message, extra),
+    },
   })
-  const reranked = CONFIG.rerank
-    ? await rerankCandidatesSafe(sessionID, query, ranked, ctx)
-    : ranked
-  const qualified = CONFIG.rerank
-    ? reranked
-    : reranked.filter(passesRelevanceGate)
-  const top = qualified.slice(0, CONFIG.maxFacts)
-  const selectedIds = new Set(top.map((r) => r.entry.id))
-  const core = coreSlot(store, directory, selectedIds, t, CONFIG.coreSlot)
-  const surfaced: RankedMemory[] = [
-    ...top,
-    ...core.map((e, i) => ({
-      entry: e,
-      base: score(e, t),
+  log("debug", "recall", {
+    sessionID,
+    dir: canonicalizeDir(directory, { pathAliases: runtimeConfig.pathAliases }),
+    abstained: result.abstained,
+    reason: result.meta.reason,
+    candidates: result.meta.candidates.length,
+    selected: result.recalled_ids.length,
+    chars: result.injected_text.length,
+  })
+  if (result.abstained || !result.injected_text) return undefined
+
+  // Keep the feedback tools (memory_useful / memory_irrelevant) working: the
+  // surfaced window is now the exact set recall injected, not a core dump.
+  const byId = new Map(store.entries.map((entry) => [entry.id, entry]))
+  const surfaced: RankedMemory[] = []
+  result.recalled_ids.forEach((id, index) => {
+    const entry = byId.get(id)
+    if (!entry) return
+    const base = score(entry, now())
+    surfaced.push({
+      entry,
+      base,
       keywordHits: 0,
       matches: [],
-      core: true,
-      rank: top.length + i + 1,
-      final: score(e, t),
-    })),
-  ]
+      core: false,
+      rank: index + 1,
+      final: base,
+    })
+  })
   lastSurface.set(sessionID, surfaced)
-  log("debug", "surface ranked", {
-    sessionID,
-    query: query.slice(0, 80),
-    candidates: ranked.length,
-    qualified: qualified.length,
-    surfaced: surfaced.length,
-  })
-  void markSurfaced(surfaced.map((r) => r.entry.id), t)
+  void markSurfaced(result.recalled_ids, now())
+  return result.injected_text
+}
 
-  // Bounded rendering: whole lines only, closing tags always present (see
-  // renderBoundedBlock in core.ts).
-  const facts = surfaced.map((r) => {
-    const e = r.entry
-    const status = e.status === "CONFLICTED" ? ", conflicted" : ""
-    return `- [${e.source}] (${e.category}${status}) ${e.text}`
-  })
-  return renderBoundedBlock(
-    ["<memory>", MEMORY_FRAMING_NOTE],
-    [
-      { open: "<summary>", items: store.summary.trim() ? [store.summary.trim()] : [], close: "</summary>" },
-      { open: "<facts>", items: facts, close: "</facts>" },
-    ],
-    ["</memory>"],
-    CONFIG.maxChars,
+/**
+ * Plugin-side LLM call used by recall / write / dream. It rides on
+ * ctx.generate.text (a self-contained call with zero tools and zero history),
+ * preferring the configured helper model so internal memory work never bills
+ * the conversation model.
+ */
+type LLMResult = { content: string }
+
+// H4: in-memory TTL cache for internal LLM decisions. A repeated/similar turn
+// (same cacheKey, e.g. the same recall rerank) must not pay a second call.
+const RECALL_LLM_CACHE_MAX = 200
+const recallLLMCache = new Map<string, { at: number; value: LLMResult }>()
+
+function recallCacheGet(key: string): LLMResult | undefined {
+  const hit = recallLLMCache.get(key)
+  if (!hit) return undefined
+  if (runtimeConfig.rerankCacheMs <= 0 || Date.now() - hit.at > runtimeConfig.rerankCacheMs) {
+    recallLLMCache.delete(key)
+    return undefined
+  }
+  return hit.value
+}
+
+function recallCacheSet(key: string, value: LLMResult): void {
+  if (runtimeConfig.rerankCacheMs <= 0) return
+  if (recallLLMCache.size >= RECALL_LLM_CACHE_MAX) {
+    const oldest = recallLLMCache.keys().next().value
+    if (oldest) recallLLMCache.delete(oldest)
+  }
+  recallLLMCache.set(key, { at: Date.now(), value })
+}
+
+async function recallCallLLM(req: {
+  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>
+  max_tokens?: number
+  temperature?: number
+  json?: boolean
+  cacheKey?: string
+  timeoutMs?: number
+}): Promise<LLMResult> {
+  const ctx = ctxRef
+  if (!ctx) throw new Error("memory plugin context unavailable")
+  const cacheKey = req.cacheKey
+  if (cacheKey) {
+    const hit = recallCacheGet(cacheKey)
+    if (hit) {
+      log("debug", "llm cache hit", { cacheKey: cacheKey.slice(0, 48) })
+      return hit
+    }
+  }
+  const prompt = req.messages.map((message) => message.content).join("\n\n")
+  // Recall/rerank calls ride on the recall model and a HARD deadline: a
+  // stalled provider degrades to the lexical fallback instead of hanging a
+  // chat turn. Background dream/write calls keep a generous bound.
+  const isRecall = !!cacheKey && (cacheKey.startsWith("recall:") || cacheKey.startsWith("rerank:"))
+  const model =
+    parseModelRef(isRecall ? (runtimeConfig.rerankModel ?? runtimeConfig.dreamModel) : runtimeConfig.dreamModel) ??
+    (isRecall ? undefined : dreamModel)
+  const timeoutMs = req.timeoutMs ?? (isRecall ? runtimeConfig.rerankTimeoutMs : 180_000)
+  const controller = new AbortController()
+  const call = ctx.generate.text(
+    (model ? { model, prompt, signal: controller.signal } : { prompt, signal: controller.signal }) as unknown as {
+      model?: ModelRef
+      prompt: string
+    },
   )
+  const callStarted = Date.now()
+  log("debug", "llm call", { recall: isRecall, timeoutMs, promptChars: prompt.length })
+  try {
+    const res = await withTimeout(call, timeoutMs, isRecall ? "recall llm call" : "memory llm call")
+    const value: LLMResult = { content: res.text }
+    log("debug", "llm call done", { ms: Date.now() - callStarted, outChars: value.content.length })
+    if (cacheKey) recallCacheSet(cacheKey, value)
+    return value
+  } finally {
+    // Tell the provider to stop if the race already gave up on it.
+    controller.abort()
+  }
+}
+
+/**
+ * Outer guard for the whole recall injection (CRITICAL #2). OpenCode must never
+ * wait on memory: on timeout the hook injects nothing and logs why.
+ */
+const HOOK_TIMEOUT = Symbol("memory-hook-timeout")
+
+async function withHookBudget<T>(label: string, fn: () => Promise<T>): Promise<T | undefined> {
+  const started = Date.now()
+  // A sentinel keeps a legitimate "nothing to inject" (undefined) apart from a
+  // real timeout: abstention is normal and must not be logged as an overrun.
+  const value = await withTimeoutOr<unknown>(
+    fn() as Promise<unknown>,
+    runtimeConfig.hookTimeoutMs,
+    HOOK_TIMEOUT,
+    label,
+  )
+  if (value === HOOK_TIMEOUT) {
+    log("warn", "memory hook budget exceeded", { label, elapsed: Date.now() - started })
+    return undefined
+  }
+  return value as T
 }
 
 // ---------------------------------------------------------------------------
@@ -694,7 +890,11 @@ async function resolveDir(
   }
   try {
     const info = await ctx.session.get({ sessionID })
-    const dir = info?.location?.directory
+    const raw = info?.location?.directory as string | undefined
+    // CRITICAL #1: every tool resolves ONE canonical project identity, so a
+    // session under /home/<user>/projects/X sees the store's /dat/projects/X
+    // entries (and write dedup matches them).
+    const dir = raw ? canonicalizeDir(raw, { pathAliases: runtimeConfig.pathAliases }) : undefined
     sessionDirCache.set(sessionID, dir)
     return dir
   } catch {
@@ -712,13 +912,37 @@ export default {
 
   async setup(ctx: PluginContext) {
     ctxRef = ctx
+    pluginOptions = parsePluginOptions(ctx.options)
+    // ONE resolution point: defaults + env + opencode.json options. Every
+    // subsequent read goes through runtimeConfig (defect #4: no dead options).
+    runtimeConfig = resolveRuntimeConfig(pluginOptions)
+    pathAliases = runtimeConfig.pathAliases
     // DREAM model: env wins over the plugin option (env is the operator
     // override, the option travels with the plugin config).
-    dreamModel =
-      parseModelRef(process.env.OPENCODE_MEMORY_DREAM_MODEL) ??
-      parseModelRef(ctx.options?.dreamModel)
+    dreamModel = parseModelRef(runtimeConfig.dreamModel)
+    embedder = createProfiledEmbedder(runtimeConfig, {
+      log: (message, extra) => log("debug", message, extra),
+    })
+    // Which backend actually embeds is a first-class fact for the operator:
+    // log it once on load (provider/model/fallback only, never a token).
+    const embeddingInfo = embedder.describe?.()
+    if (!embeddingInfo || embeddingInfo.disabled) {
+      embedder = undefined
+      log("info", "dense embeddings disabled; lexical FTS5/BM25 + rerank only", {
+        provider: embeddingInfo?.provider ?? runtimeConfig.embeddingProvider,
+      })
+    } else {
+      log("info", "embeddings active", {
+        provider: embeddingInfo.provider,
+        type: embeddingInfo.type,
+        model: embeddingInfo.model,
+        dim: embeddingInfo.dim,
+        fallback: embeddingInfo.fallback ?? "none",
+        cache: "embeddings." + embeddingInfo.provider + ".json",
+      })
+    }
 
-    if (CONFIG.off) {
+    if (runtimeConfig.off) {
       log("info", "memory disabled via OPENCODE_MEMORY_OFF=1")
       return
     }
@@ -779,7 +1003,7 @@ export default {
       try {
         if (!event.sessionID) return
         if (consolidationIDs.has(event.sessionID)) return
-        const block = await buildMemoryBlock(event.sessionID, ctx)
+        const block = await withHookBudget("context recall", () => buildMemoryBlock(event.sessionID, ctx))
         if (block) {
           event.system.push({ type: "text", text: block })
         }
@@ -803,12 +1027,26 @@ export default {
       // Merge, do not clobber: the injector snapshot is stale by the time it
       // persists (see mergeInjectedSessions).
       saveState: (state) => mergeInjectedSessions((state as State).injectedSessions ?? {}),
-      buildBlock: async (_sessionID, info) => {
-        const store = await getStore()
-        return buildAcpL0Block(store, info.directory, now(), CONFIG.acpMaxChars, CONFIG.acpCoreSlot)
+      buildBlock: async (_sessionID, info, promptText) => {
+        // Query-aware: the first prompt's own text selects the memories, so an
+        // ACP session gets the same precision-first block as a native one.
+        const budgeted = await withHookBudget("acp recall", () =>
+          buildMemoryBlock(_sessionID, ctx, {
+            query: promptText ?? "",
+            maxChars: runtimeConfig.acpMaxChars,
+          }),
+        )
+        return budgeted ?? undefined
       },
       log,
     })
+    // Title and compaction are auxiliary generations: mark them so recall does
+    // not run for a request that will never use the memories.
+    const markAux = async (event: { sessionID?: string }) => {
+      if (event?.sessionID) auxRecallUntil.set(event.sessionID, now() + 5000)
+    }
+    const titleHook = await ctx.session.hook("title", markAux)
+    const compactionHook = await ctx.session.hook("compaction", markAux)
     const promptHook = await ctx.session.hook("prompt", async (event) => {
       try {
         await injectFirstTurnMemory(event as { sessionID?: string; prompt?: { text?: string } })
@@ -851,6 +1089,7 @@ export default {
           const dir = await resolveDir(context.sessionID, ctx)
           const store = await getStore()
           const hits = readQuery(store, dir, {
+            pathAliases: runtimeConfig.pathAliases,
             query: args.query ? String(args.query) : undefined,
             category: args.category ? String(args.category) : undefined,
             scope:
@@ -860,7 +1099,12 @@ export default {
                   ? "global"
                   : undefined,
           })
-          if (hits.length === 0) return { content: "No memory entries found." }
+          if (hits.length === 0) {
+            if (SUMMARY_INTENT_RE.test(String(args.query ?? "")) && store.summary) {
+              return { content: "Summary: " + clipSummary(store.summary) }
+            }
+            return { content: "No memory entries found." }
+          }
           // Active recall telemetry: the agent deliberately looked these up
           // and is receiving them. Fire-and-forget and fail-safe: a telemetry
           // write must never fail the read tool.
@@ -870,7 +1114,9 @@ export default {
           }
           return {
             content: [
-              store.summary ? `Summary: ${store.summary}` : null,
+              SUMMARY_INTENT_RE.test(String(args.query ?? "")) && store.summary
+                ? "Summary: " + clipSummary(store.summary)
+                : null,
               ...hits.map(
                 (e) => `- [${e.id}] (${e.scope}/${e.category}, ${e.source}) ${e.text}`,
               ),
@@ -973,6 +1219,7 @@ export default {
               dir,
               0.6,
               sensitivity === "local-only",
+              runtimeConfig.pathAliases,
             )
             if (existing) {
               if (existing.status === "ARCHIVED") {
@@ -1030,7 +1277,7 @@ export default {
               })
             }
             fresh.updatedAt = now()
-            prune(fresh, now(), CONFIG.maxEntries, pruneOptions())
+            prune(fresh, now(), runtimeConfig.maxEntries, pruneOptions())
             await writeStore(fresh)
           })
           return { content: `Remembered (${scope})${status}: ${text}` }
@@ -1073,8 +1320,8 @@ export default {
             const fresh = await getStore()
             // Archived entries are addressable by id so an archived lesson can
             // be recovered; normal lookups stay on the readable set.
-            const visible = readableEntries(fresh, dir)
-            const archived = args.id ? archivedEntries(fresh, dir) : []
+            const visible = readableEntries(fresh, dir, { pathAliases: runtimeConfig.pathAliases })
+            const archived = args.id ? archivedEntries(fresh, dir, runtimeConfig.pathAliases) : []
             const target = args.id
               ? (visible.find((e) => e.id === args.id) ?? archived.find((e) => e.id === args.id))
               : args.match
@@ -1126,7 +1373,7 @@ export default {
         async execute(args: any, context) {
           const dir = await resolveDir(context.sessionID, ctx)
           const store = await getStore()
-          const e = readableEntries(store, dir).find((x) => x.id === args.id)
+          const e = readableEntries(store, dir, { pathAliases: runtimeConfig.pathAliases }).find((x) => x.id === args.id)
           if (!e) return { content: "No memory entry with this id." }
           const t = now()
           const days = Math.max(0, (t - e.lastSeen) / DAY)
@@ -1210,8 +1457,8 @@ export default {
         async execute(args: any, context) {
           const dir = await resolveDir(context.sessionID, ctx)
           const store = await getStore()
-          const s = readableEntries(store, dir)
-          const archived = archivedEntries(store, dir)
+          const s = readableEntries(store, dir, { pathAliases: runtimeConfig.pathAliases })
+          const archived = archivedEntries(store, dir, runtimeConfig.pathAliases)
           const full = store
           const show = args.show ?? "stats"
           const limit = Math.max(1, Math.min(50, Number(args.limit ?? 10)))
@@ -1268,6 +1515,26 @@ export default {
               0,
             )
             out.push(`Surfaced in last prompts: ${totalSurface}/${s.length}`)
+            const liveEmbedding = embedder?.describe?.()
+            if (liveEmbedding && !liveEmbedding.disabled) {
+              out.push(
+                "Embeddings: " +
+                  liveEmbedding.provider +
+                  " (" +
+                  liveEmbedding.type +
+                  ", " +
+                  liveEmbedding.model +
+                  (liveEmbedding.dim ? ", " + liveEmbedding.dim + "-d" : "") +
+                  ")" +
+                  (liveEmbedding.fallback ? " | fallback " + liveEmbedding.fallback : ""),
+              )
+            } else {
+              out.push(
+                "Embeddings: off / unavailable (provider " +
+                  runtimeConfig.embeddingProvider +
+                  ") - lexical FTS5/BM25 + rerank only",
+              )
+            }
             if (archived.length > 0) {
               out.push(
                 `Archived: ${archived.length} — inspect with show="archived"; restore with memory_update id=<id>.`,
@@ -1316,7 +1583,12 @@ export default {
             }
           } else if (show === "project") {
             const list = s
-              .filter((e) => e.scope === "project" && e.projectID === dir)
+              .filter(
+                (e) =>
+                  e.scope === "project" &&
+                  !!dir &&
+                  canonicalizeDir(e.projectID, { pathAliases: runtimeConfig.pathAliases }) === dir,
+              )
               .slice(0, limit)
             out.push(
               `Project entries (directory: ${dir ?? "unknown"}) — ${list.length}/${s.filter((e) => e.scope === "project").length}:`,
@@ -1373,7 +1645,7 @@ export default {
           let ok = false
           await withLock(async () => {
             const fresh = await getStore()
-            const visible = readableEntries(fresh, dir)
+            const visible = readableEntries(fresh, dir, { pathAliases: runtimeConfig.pathAliases })
             if (!visible.some((e) => e.id === args.id)) return
             ok = applyUsefulFeedback(fresh, args.id, now())
             if (ok) {
@@ -1407,7 +1679,7 @@ export default {
           let ok = false
           await withLock(async () => {
             const fresh = await getStore()
-            const visible = readableEntries(fresh, dir)
+            const visible = readableEntries(fresh, dir, { pathAliases: runtimeConfig.pathAliases })
             if (!visible.some((e) => e.id === args.id)) return
             ok = applyIrrelevantFeedback(fresh, args.id, now())
             if (ok) {
@@ -1446,7 +1718,9 @@ export default {
           let removed = 0
           await withLock(async () => {
             const fresh = await getStore()
-            const forgettable = new Set(readableEntries(fresh, dir).map((e) => e.id))
+            const forgettable = new Set(
+              readableEntries(fresh, dir, { pathAliases: runtimeConfig.pathAliases }).map((e) => e.id),
+            )
             const before = fresh.entries.length
             fresh.entries = fresh.entries.filter((e) => {
               if (!forgettable.has(e.id)) return true
@@ -1496,9 +1770,14 @@ export default {
             const archived = (fresh.archived = fresh.archived ?? [])
             const before = fresh.entries.length + archived.length
             if (args.scope === "project") {
-              removed = clearProjectEntries(fresh, dir)
+              removed = clearProjectEntries(fresh, dir, runtimeConfig.pathAliases)
               const keepArchived = archived.filter(
-                (e) => !(e.scope === "project" && !!dir && e.projectID === dir),
+                (e) =>
+                  !(
+                    e.scope === "project" &&
+                    !!dir &&
+                    canonicalizeDir(e.projectID, { pathAliases: runtimeConfig.pathAliases }) === dir
+                  ),
               )
               removed += archived.length - keepArchived.length
               fresh.archived = keepArchived
@@ -1522,6 +1801,67 @@ export default {
           }
         },
       })
+
+      // ---- memory_dream ----
+      editor.add({
+        options: { codemode: false },
+        name: "memory_dream",
+        description:
+          "Consolidate long-term memory now (the /dream pass). Five verified phases: archive status journals, commit-hash notes and fake-global project leaks; rescope misplaced entries; compress bloated ones; merge redundant clusters; regenerate SUMMARY.md. Durable rules, preferences, environment facts and root causes are never dropped. Use it after a long session or when the store looks noisy.",
+        input: {
+          type: "object",
+          properties: {
+            dry_run: { type: "boolean", description: "Report what would change without writing the store" },
+          },
+          required: [],
+        },
+        execute: async (raw: unknown) => {
+          const args = (raw ?? {}) as { dry_run?: boolean }
+          // (a) Brief critical section: copy the active set and release the
+          // lock immediately (well under 10ms even for a 400-entry store).
+          const snapshot = await withLock(async () => snapshotEntries((await getStore()).entries))
+          // (b) ALL LLM phases run WITHOUT the store lock. The old code held
+          // .lock across ~15 provider calls, so any concurrent memory_write
+          // failed after its 2s lock timeout.
+          const outcome = await dreamStore(snapshot.entries, {
+            callLLM: recallCallLLM,
+            embed: embedder ? embedder.embed : null,
+            pathAliases: runtimeConfig.pathAliases,
+            log: (message, extra) => log("debug", message, extra),
+          })
+          if (!args.dry_run) {
+            // (c) Brief critical section: 3-way merge against the LIVE store,
+            // preserving entries created/updated while dream was running.
+            await withLock(async () => {
+              const current = await getStore()
+              const merged = mergeDreamResult(current, snapshot, outcome, now())
+              await writeStore(merged)
+            })
+          }
+          log("info", "dream finished", {
+            kept: outcome.kept_entries.length,
+            archived: outcome.removed_or_archived_ids.length,
+            merged: outcome.merged_or_synthesized.length,
+            llm_calls: outcome.llm_calls,
+          })
+          const stats = [
+            `${outcome.kept_entries.length} kept`,
+            `${outcome.removed_or_archived_ids.length} archived`,
+            `${outcome.merged_or_synthesized.length} merged`,
+            `${outcome.meta.compressed.length} compressed`,
+            `${outcome.meta.rescoped.length} rescoped`,
+          ].join(", ")
+          return {
+            content: [
+              args.dry_run ? "Dry run — the store was NOT written." : "Memory consolidated.",
+              stats,
+              `Integrity: ${outcome.meta.integrity_ok ? "ok" : "CHECK FAILED"}`,
+              "",
+              outcome.summary_text.slice(0, 4000),
+            ].join("\n"),
+          }
+        },
+      })
     })
 
     // Plugin-local `commands/memory.md` files are not discovered by OpenCode
@@ -1530,6 +1870,22 @@ export default {
     // `/memory write ...` reliably reaches the memory tools instead of being
     // reported as an unknown command.
     const commandReg = await ctx.command.transform((editor) => {
+      editor.add({
+        name: "dream",
+        description: "Consolidate long-term memory: garden the store and regenerate SUMMARY.md",
+        execute: async ({ sessionID, prompt, delivery }) => {
+          await ctx.session.prompt({
+            sessionID,
+            delivery,
+            text: [
+              "Run the memory_dream tool now to consolidate long-term memory (archive noise, rescope leaks, merge duplicates, regenerate SUMMARY.md).",
+              "Do not call memory_clear or delete any durable fact.",
+              prompt.text ? `User note: ${prompt.text}` : "",
+            ].join("\n\n"),
+            files: prompt.files,
+          })
+        },
+      })
       editor.add({
         name: "memory",
         description: "Read or update long-term memory using the memory_* tools",
@@ -1550,8 +1906,8 @@ export default {
     })
 
     // ------ Sweep timers ------
-    const timer = setTimeout(() => void sweep(), CONFIG.sweepStartMs)
-    const interval = setInterval(() => void sweep(), CONFIG.sweepIntervalMs)
+    const timer = setTimeout(() => void sweep(), runtimeConfig.sweepStartMs)
+    const interval = setInterval(() => void sweep(), runtimeConfig.sweepIntervalMs)
 
     // ------ Cleanup ------
     return () => {
@@ -1562,6 +1918,8 @@ export default {
       eventController.abort()
       void contextHook.dispose()
       void promptHook.dispose()
+      void titleHook.dispose()
+      void compactionHook.dispose()
       void toolReg.dispose()
       void commandReg.dispose()
     }

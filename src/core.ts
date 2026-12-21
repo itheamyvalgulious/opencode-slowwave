@@ -2,6 +2,8 @@
 // it can be unit-tested directly. The plugin entrypoint (index.ts) imports
 // from here; nothing of this module is re-exported from the entrypoint.
 
+import { canonicalizeDir, type PathAliases } from "./scope.ts"
+
 export type Entry = {
   id: string
   text: string
@@ -37,7 +39,17 @@ export type Entry = {
   conflictAt?: number
   supersededAt?: number
   archivedAt?: number
-  archiveReason?: "decayed" | "over-cap" | "unused" | "manual"
+  archiveReason?:
+    | "decayed"
+    | "over-cap"
+    | "unused"
+    | "manual"
+    // Provenance-preserving DREAM reasons (M2): an audit can tell WHY an entry
+    // left the active set instead of every archive looking like time decay.
+    | "dream-pollution"
+    | "dream-merged"
+    | "dream-superseded"
+    | "dream-rescoped"
   // Usage feedback (v2): how the memory performed in retrieval.
   useCount?: number
   lastUsed?: number
@@ -298,8 +310,15 @@ export function topicClash(a: string, b: string): boolean {
 //     human user.
 // ---------------------------------------------------------------------------
 
-export function projectVisible(e: Entry, directory: string | undefined): boolean {
-  return e.scope === "global" || (e.scope === "project" && !!directory && e.projectID === directory)
+export function projectVisible(e: Entry, directory: string | undefined, pathAliases?: PathAliases): boolean {
+  if (e.scope === "global" || !e.scope) return true
+  if (e.scope !== "project" || !directory) return false
+  // Canonical identity: /home/<user>/projects/X and /dat/projects/X are ONE
+  // project, so a session that reports the symlinked path must still see the
+  // entries persisted under the canonical path (CRITICAL #1).
+  const target = canonicalizeDir(directory, { pathAliases })
+  const project = canonicalizeDir(e.projectID, { pathAliases })
+  return !!target && !!project && target === project
 }
 
 export function isLocalOnly(e: Entry): boolean {
@@ -313,17 +332,17 @@ export function isLocalOnly(e: Entry): boolean {
 export function readableEntries(
   store: Store,
   directory: string | undefined,
-  opts: { includeArchived?: boolean } = {},
+  opts: { includeArchived?: boolean; pathAliases?: PathAliases } = {},
 ): Entry[] {
-  const active = store.entries.filter((e) => projectVisible(e, directory) && !isLocalOnly(e))
+  const active = store.entries.filter((e) => projectVisible(e, directory, opts.pathAliases) && !isLocalOnly(e))
   if (opts.includeArchived !== true) return active
-  return [...active, ...archivedEntries(store, directory)]
+  return [...active, ...archivedEntries(store, directory, opts.pathAliases)]
 }
 
 // Soft-archived entries visible in this context (memory_inspect / restore).
-export function archivedEntries(store: Store, directory: string | undefined): Entry[] {
+export function archivedEntries(store: Store, directory: string | undefined, pathAliases?: PathAliases): Entry[] {
   return (store.archived ?? []).filter(
-    (e) => projectVisible(e, directory) && !isLocalOnly(e),
+    (e) => projectVisible(e, directory, pathAliases) && !isLocalOnly(e),
   )
 }
 
@@ -332,8 +351,8 @@ export function archivedEntries(store: Store, directory: string | undefined): En
 // consolidation session is an untrusted child that must not see or modify
 // anything outside its own project either. ARCHIVED entries are excluded:
 // DREAM must never resurrect, rewrite or delete a soft-deleted lesson.
-export function consolidationEntries(store: Store, directory: string | undefined): Entry[] {
-  return readableEntries(store, directory)
+export function consolidationEntries(store: Store, directory: string | undefined, pathAliases?: PathAliases): Entry[] {
+  return readableEntries(store, directory, { pathAliases })
 }
 
 // In-place rewrite target for memory_write: restricted to the SAME scope (and
@@ -349,12 +368,15 @@ export function findWritableTarget(
   directory: string | undefined,
   threshold = 0.6,
   includeLocalOnly = false,
+  pathAliases?: PathAliases,
 ): Entry | undefined {
+  const target = scope === "project" ? canonicalizeDir(directory, { pathAliases }) : ""
   const candidates = entries.filter(
     (e) =>
       (includeLocalOnly || !isLocalOnly(e)) &&
       e.scope === scope &&
-      (scope === "global" || e.projectID === directory),
+      (scope === "global" ||
+        (!!target && canonicalizeDir(e.projectID, { pathAliases }) === target)),
   )
   return findSimilar(candidates, text, threshold)
 }
@@ -497,7 +519,13 @@ function matchesQuery(e: Entry, q: string, groups: QueryTermGroup[], cjkTerms: s
 export function readQuery(
   store: Store,
   directory: string | undefined,
-  opts: { query?: string; category?: string; scope?: "global" | "project"; includeArchived?: boolean } = {},
+  opts: {
+    query?: string
+    category?: string
+    scope?: "global" | "project"
+    includeArchived?: boolean
+    pathAliases?: PathAliases
+  } = {},
 ): Entry[] {
   // The raw (case-preserving) query feeds the identifier grammar; only the
   // legacy substring path uses the lowercased form.
@@ -510,7 +538,7 @@ export function readQuery(
   const categoryFilter = opts.category
     ? (CATEGORY_ALIASES[opts.category.toLowerCase()] ?? opts.category)
     : undefined
-  return readableEntries(store, directory, { includeArchived: opts.includeArchived })
+  return readableEntries(store, directory, { includeArchived: opts.includeArchived, pathAliases: opts.pathAliases })
     .filter((e) => !q || matchesQuery(e, q, groups, cjkTerms))
     .filter((e) => !categoryFilter || e.category === categoryFilter)
     .filter((e) => !opts.scope || e.scope === opts.scope)
@@ -519,9 +547,12 @@ export function readQuery(
 
 // memory_clear(scope="project") removes ONLY the current project's entries —
 // never another project's project-scoped memories. Returns the removed count.
-export function clearProjectEntries(store: Store, directory: string | undefined): number {
+export function clearProjectEntries(store: Store, directory: string | undefined, pathAliases?: PathAliases): number {
   const before = store.entries.length
-  store.entries = store.entries.filter((e) => !(e.scope === "project" && !!directory && e.projectID === directory))
+  const target = canonicalizeDir(directory, { pathAliases })
+  store.entries = store.entries.filter(
+    (e) => !(e.scope === "project" && !!target && canonicalizeDir(e.projectID, { pathAliases }) === target),
+  )
   return before - store.entries.length
 }
 
@@ -1097,6 +1128,8 @@ export type RetrieveOptions = {
   excludeSensitivity?: Set<Entry["sensitivity"]>
   // Candidate window handed to the (optional) semantic reranker.
   candidateCount?: number
+  /** Canonical project-path aliases (scope.ts). */
+  pathAliases?: PathAliases
 }
 
 // Lexical stage of the hybrid pipeline: scope filter + expanded-keyword
@@ -1111,12 +1144,16 @@ export function retrieve(
 ): RankedMemory[] {
   const window = opts.candidateCount ?? 30
   const expanded = expandTopicKeywordsDetailed(topicKeywords(query))
+  const canonicalDir = canonicalizeDir(directory, { pathAliases: opts.pathAliases })
   const candidates = store.entries.filter(
     (e) =>
       e.status !== "SUPERSEDED" &&
       e.status !== "ARCHIVED" &&
       (e.expiresAt === undefined || e.expiresAt > t) &&
-      (e.scope === "global" || (e.scope === "project" && e.projectID === directory)) &&
+      (e.scope === "global" ||
+        (e.scope === "project" &&
+          !!canonicalDir &&
+          canonicalizeDir(e.projectID, { pathAliases: opts.pathAliases }) === canonicalDir)) &&
       !(opts.excludeSensitivity && e.sensitivity && opts.excludeSensitivity.has(e.sensitivity)),
   )
   const ranked = candidates.map((e) => {
@@ -1152,7 +1189,15 @@ export function passesRelevanceGate(r: Pick<RankedMemory, "matches">): boolean {
 // are injected anyway (operative preferences always available), newest first,
 // up to maxCore. CONFLICTED entries are kept visible so they can be resolved;
 // ARCHIVED entries are never resurrected by the slot.
-export function coreSlot(store: Store, directory: string | undefined, exclude: Set<string>, t = Date.now(), maxCore = 3): Entry[] {
+export function coreSlot(
+  store: Store,
+  directory: string | undefined,
+  exclude: Set<string>,
+  t = Date.now(),
+  maxCore = 3,
+  pathAliases?: PathAliases,
+): Entry[] {
+  const canonicalDir = canonicalizeDir(directory, { pathAliases })
   return store.entries
     .filter(
       (e) =>
@@ -1160,7 +1205,10 @@ export function coreSlot(store: Store, directory: string | undefined, exclude: S
         e.status !== "ARCHIVED" &&
         e.tier === "core" &&
         (e.expiresAt === undefined || e.expiresAt > t) &&
-        (e.scope === "global" || (e.scope === "project" && e.projectID === directory)) &&
+        (e.scope === "global" ||
+          (e.scope === "project" &&
+            !!canonicalDir &&
+            canonicalizeDir(e.projectID, { pathAliases }) === canonicalDir)) &&
         e.sensitivity !== "local-only" &&
         !exclude.has(e.id),
     )
