@@ -733,3 +733,19 @@ describe("plugin wiring", () => {
   })
 })
 
+
+describe("config rerank parity", () => {
+  test("an explicit rerank option drives both rerank fields", () => {
+    const withOption = config.resolveRuntimeConfig({ rerank: true }, {})
+    expect(withOption.rerank).toBe(true)
+    expect(withOption.recallRerank).toBe(true)
+
+    const off = config.resolveRuntimeConfig({ rerank: false }, {})
+    expect(off.rerank).toBe(false)
+    expect(off.recallRerank).toBe(false)
+
+    // No option: the env var still decides both fields.
+    expect(config.resolveRuntimeConfig({}, { OPENCODE_MEMORY_RERANK: "1" }).rerank).toBe(true)
+    expect(config.resolveRuntimeConfig({}, { OPENCODE_MEMORY_RERANK: "0" }).rerank).toBe(false)
+  })
+})

@@ -523,7 +523,10 @@ export function resolveRuntimeConfig(
     inProgressTimeoutMs: envNum(env, "OPENCODE_MEMORY_INPROGRESS_TIMEOUT_MS", CONFIG.inProgressTimeoutMs),
     // Plugin option rerank wins; otherwise the env default (ON unless "0").
     recallRerank: options.rerank ?? boolEnv(env, "OPENCODE_MEMORY_RERANK", CONFIG.recallRerank),
-    rerank: boolEnv(env, "OPENCODE_MEMORY_RERANK", CONFIG.rerank),
+    // Same switch for the legacy field: an explicit `rerank: true` in
+    // opencode.json must not silently resolve to OFF just because the env var
+    // is unset (it did, so the two fields disagreed on the same install).
+    rerank: options.rerank ?? boolEnv(env, "OPENCODE_MEMORY_RERANK", CONFIG.rerank),
     rerankCandidates: envNum(env, "OPENCODE_MEMORY_RERANK_CANDIDATES", CONFIG.rerankCandidates),
     rerankTimeoutMs: Math.max(0, num(options.rerankTimeoutMs, envNum(env, "OPENCODE_MEMORY_RERANK_TIMEOUT_MS", CONFIG.rerankTimeoutMs))),
     rerankCacheMs: Math.max(0, envNum(env, "OPENCODE_MEMORY_RERANK_CACHE_MS", CONFIG.rerankCacheMs)),
