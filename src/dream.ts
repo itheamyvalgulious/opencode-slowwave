@@ -474,7 +474,30 @@ export function clipAtBoundary(text: string, max: number): string {
   if (cut >= Math.floor(max * 0.4)) return window.slice(0, cut).trim()
   const space = window.lastIndexOf(" ")
   const hard = space >= Math.floor(max * 0.4) ? window.slice(0, space) : window
-  return hard.trim().replace(/[,;:，；：]$/, "") + " …"
+  // A dense CJK line with embedded identifiers has no usable space before the
+  // budget: cutting at `max` then lands inside a token ("tools/fixr", "levels/")
+  // and the model echoes that half-word into SUMMARY.md. Back the cut off to the
+  // start of the token it would split, then drop the separator it leaves behind.
+  const safe = backOffSplitToken(hard, line.charAt(hard.length))
+  return safe.trim().replace(/[,;:，；：、/._\-]+$/, "") + " …"
+}
+
+/** True while `char` can be part of an ASCII token (identifier, path, number). */
+function isTokenChar(char: string): boolean {
+  return /[0-9A-Za-z_.\-]/.test(char)
+}
+
+/**
+ * Drop the trailing ASCII token when the cut would split it in two.
+ * `text` ends exactly where the excerpt stops and `next` is the character the
+ * original text continues with: if both sides are token characters the tail is
+ * a half-word and must not survive.
+ */
+function backOffSplitToken(text: string, next: string): string {
+  if (!next || !isTokenChar(next)) return text
+  let i = text.length
+  while (i > 0 && isTokenChar(text.charAt(i - 1))) i--
+  return text.slice(0, i)
 }
 
 function summarySourceLine(entry: DreamEntry, max = 320): string {
@@ -590,13 +613,48 @@ function repairBullet(body: string, sources: string[]): string {
       const next = source.charAt(clean.length)
       // The entry continues with a word/character where the bullet stopped:
       // that is exactly the mid-word truncation this guard removes.
-      if (/[A-Za-z0-9]/.test(next) || /[\u3400-\u9fff]/.test(next)) {
+      if (isTokenChar(next) || /[\u3400-\u9fff]/.test(next)) {
         return clipAtBoundary(source, Math.max(140, Math.min(300, clean.length + 80)))
       }
     }
   }
   if (clean.length > 420) return clipAtBoundary(clean, 400)
   return clean
+}
+
+/**
+ * The model may also append its OWN "…" to a half-sentence it copied from the
+ * prompt ("… tools/fixr …"). Such a bullet is not a strict prefix of any entry,
+ * so `repairBullet` cannot complete it; instead the truncated identifier is
+ * dropped so a persisted line never ends inside a word. A trailing token that
+ * really is a complete word somewhere in the store is kept as-is.
+ */
+function repairEllipsisBullet(body: string, sources: string[]): string {
+  const match = /\s*(?:…|\.\.\.)\s*$/.exec(body)
+  if (!match) return body
+  const stem = body.slice(0, match.index).trim()
+  if (!stem) return stem
+  // 1. Some entry literally continues the bullet: finish it properly.
+  for (const source of sources) {
+    if (source.length > stem.length + 8 && source.startsWith(stem)) {
+      return clipAtBoundary(source, Math.max(140, Math.min(300, stem.length + 80)))
+    }
+  }
+  // 2. Otherwise shed a trailing token that is not a known whole word so the
+  //    line stops between words instead of inside one.
+  let head = stem
+  const tail = /[0-9A-Za-z_.\-]+$/.exec(stem)
+  if (tail && tail[0].length > 0) {
+    const word = tail[0]
+    const known = sources.some((source) => {
+      const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      return new RegExp("(^|[^0-9A-Za-z_.\\-])" + escaped + "(?:$|[^0-9A-Za-z_.\\-])").test(source)
+    })
+    if (!known) head = stem.slice(0, stem.length - word.length)
+  }
+  head = head.trim().replace(/[(\[（【{,;:，；：、/._\-]+$/, "")
+  // Still keep the excerpt marker, but never at the cost of a half-word.
+  return head ? head + " …" : stem
 }
 
 /**
@@ -688,7 +746,7 @@ export function repairSummary(text: string, entries: Array<{ text?: string }>): 
     if (/^\s*\x60\x60\x60/.test(line)) continue
     if (/^\s*[-*]\s+/.test(line)) {
       const body = line.replace(/^\s*[-*]\s+/, "")
-      out.push("- " + repairBullet(body, sources))
+      out.push("- " + repairEllipsisBullet(repairBullet(body, sources), sources))
       continue
     }
     out.push(line)
