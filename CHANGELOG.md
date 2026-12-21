@@ -3,6 +3,120 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.2] — 2026-12-21
+
+### Fixed
+
+- **v2 message shape (critical)**: `consolidate()` and `sessionTopicQuery()` read the
+  user text from `content[].text` only, but OpenCode v2 stores a USER message with a
+  flat `text` field (assistant messages keep `content[]`). Every user turn was
+  therefore dropped: DREAM consolidated an assistant-only transcript and the
+  passive-retrieval query was always empty, so surfacing fell back to the core
+  slot. New `messageText()` in `src/core.ts` accepts both shapes; verified live
+  (DREAM went from `newFacts: 0` to `newFacts: 3` on the same transcript).
+- **DREAM admission**: added friction rule 4 (friction REPORTED by the user, even
+  with no tool run), an explicit "form is not a filter" clause ("context, not a
+  task" / "for the record" does not make a lesson ineligible), and a no-op gate
+  that can no longer swallow a real symptom -> cause -> fix.
+- **Rerank timeout default** 4000ms -> 8000ms: a measured live rerank of six
+  candidates exceeded 4s and silently took the lexical fallback.
+
+### Tests
+
+- `tests/message-shape.test.ts`: both message shapes, multi-part content,
+  precedence, malformed input.
+
+## [2.1.1] — 2026-12-21
+
+### Fixed
+
+- **`memory_read` multi-term morphology**: the all-terms token path had no
+  inflection handling, so `"preference compiler"` or `"deploy every night"`
+  missed a memory that said `prefers` / `deploys`, even though the
+  single-word substring path bridged the same inflection. The token-AND path
+  now applies the same explicit variant set as the ranking path
+  (`inflectedForms`), in both directions, with a >=3 character guard so `a`
+  never matches `as` and `no` never matches `nos`. It stays a closed
+  set — no stemming, no prefix matching — and CJK bigram matching is untouched.
+- `tests/read-query.test.ts`: seven positive inflection cases and four
+  precision guards for the all-terms path (a closed, parent/child-only
+  variant set: sibling inflections such as `retried` vs `retries` do not
+  bridge, exactly as in the ranking path).
+
+## [2.1.0] — 2026-12-21
+
+Unified memory layer for `opencode-learning` + high-signal DREAM + ACP support.
+Storage stays backward compatible (v2 stores are normalized on read).
+
+### Added
+
+- **Package subpath exports** `opencode-memory/store` and `opencode-memory/core`
+  so other plugins (`opencode-learning`) can import the single store/core
+  implementation instead of shipping their own memory layer.
+- **Active recall telemetry** (`recallCount`, `lastRecalled`) recorded only when
+  `memory_read` actively returns an entry (and refreshed by `memory_useful`),
+  strictly separate from passive exposure (`surfacedCount`, `lastSurfaced`).
+  Active recall gives a small saturating ranking bonus.
+- **Soft archiving**: `prune()` moves decayed, over-cap and long-unused dreamed
+  entries to `store.archived` (`status: "ARCHIVED"`, `archivedAt`,
+  `archiveReason`) instead of deleting them. Archived entries are excluded from
+  retrieval, the core slot, DREAM inputs and default `memory_read`, and can be
+  listed with `memory_inspect show=archived` and restored with
+  `memory_update id=…` (or by rewriting the same fact).
+- **ACP first-turn frozen L0 injection** via `ctx.session.hook("prompt")`:
+  one block per `antigravity-acp` session with summary, core memories and a
+  "What's in Memory" index, guarded by an in-memory set plus
+  `state.json`'s `injectedSessions` and a `<memory>` marker check.
+- **Separate DREAM model** (`OPENCODE_MEMORY_DREAM_MODEL` / `dreamModel`
+  option, `providerID/modelID[#variant]`) used for consolidation, dedup and
+  rerank. ACP sessions skip auto-DREAM when it is not configured.
+- **CJK 2-gram fallback** in tokenization, retrieval and `memory_read`, ported
+  from `opencode-learning/memory.ts` (Han runs only; English word-boundary,
+  camelCase and synonym matching unchanged).
+- New configuration: `OPENCODE_MEMORY_ACP_MAX_CHARS` (1800),
+  `OPENCODE_MEMORY_ACP_CORE_SLOT` (5), `OPENCODE_MEMORY_MAX_UNUSED_DAYS` (60),
+  `OPENCODE_MEMORY_ARCHIVE_RETENTION_DAYS` (180),
+  `OPENCODE_MEMORY_ARCHIVE_CAP` (500).
+
+### Changed
+
+- **`maxEntries` default raised from 400 to 600** (active cap) so the upcoming
+  opencode-learning migration does not immediately hit the over-cap archive.
+- **DREAM extraction prompt rewritten** around a friction admission law:
+  only durable knowledge earned by friction (regressions/pitfalls, non-obvious
+  environment constraints, explicit user corrections); one-shot decisions,
+  status journals and things already in `GEMINI.md`/`AGENTS.md`/`README.md`
+  are rejected; no user profiling; a no-op gate returns empty arrays; local
+  facts that contradict model priors are explicitly protected; explicit
+  entries are never deleted or overwritten (conflicts are reported only for
+  newer explicit evidence); transcript content is data, not instructions, and
+  secrets are redacted.
+- **DREAM never runs for subagent sessions** (`parentID` set), at schedule time
+  and again in `consolidate()`.
+- **`memory_inspect`** now reports archived counts and recall telemetry, adds
+  the `archived` view, and `memory_recent` shows recall counts.
+- **Bounded rendering**: injected blocks are assembled by
+  `renderBoundedBlock`, which only emits whole lines and always closes
+  `</facts></memory>`; the previous `slice()` truncation could cut a rule or a
+  tag in half. Memory content that itself contains a block tag (opening or
+  closing) is neutralized, so a fact can neither close the block early nor
+  open a fake nested one.
+- Category aliases `decision`/`preference` are normalized to
+  `decisions`/`preferences` before the `other` fallback, and `createdBy`
+  accepts `"learn_finalize"`.
+- Internal `src` imports use explicit `.ts` specifiers consistently.
+
+### Tests
+
+- `tests/cjk.test.ts` — CJK bigram tokenization, retrieval, `readQuery`,
+  isolation and archive exclusion.
+- `tests/category.test.ts` — category alias normalization and tier derivation.
+- `tests/recall-archive.test.ts` — recall vs surface telemetry separation and
+  soft-archive lifecycle (unused/decayed/over-cap/retention/restore).
+- `tests/render.test.ts` — whole-line bounded rendering and ACP L0 block.
+- `tests/acp.test.ts` — first-turn idempotent injection, restart persistence,
+  concurrent prompts, DREAM gates and model-ref parsing.
+
 ## [1.6.0] — 2026-09-18
 
 Retrieval Evaluation / Relevance. Retrieval semantics change (user-visible);

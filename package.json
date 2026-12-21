@@ -1,6 +1,6 @@
 {
   "name": "opencode-memory",
-  "version": "2.0.0",
+  "version": "2.1.2",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
@@ -9,7 +9,9 @@
   "description": "Local-first persistent memory for OpenCode (v2 plugin API).",
   "type": "module",
   "exports": {
-    ".": "./index.ts"
+    ".": "./index.ts",
+    "./store": "./src/store.ts",
+    "./core": "./src/core.ts"
   },
   "files": [
     "index.ts",

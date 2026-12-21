@@ -13,9 +13,27 @@ export const CONFIG = {
   auto: process.env.OPENCODE_MEMORY_AUTO === "1",
   debug: process.env.OPENCODE_MEMORY_DEBUG === "1",
   delayMs: Number(process.env.OPENCODE_MEMORY_DELAY_MS ?? 90000),
-  maxEntries: Number(process.env.OPENCODE_MEMORY_MAX_ENTRIES ?? 400),
+  // Active (non-archived) entry cap. Raised from 400 to 600 so the upcoming
+  // opencode-learning migration does not immediately push the store into the
+  // over-cap archive path.
+  maxEntries: Number(process.env.OPENCODE_MEMORY_MAX_ENTRIES ?? 600),
   maxFacts: Number(process.env.OPENCODE_MEMORY_MAX_FACTS ?? 18),
   maxChars: Number(process.env.OPENCODE_MEMORY_MAX_CHARS ?? 2400),
+  // ACP first-turn frozen block (see buildAcpL0Block). Kept smaller than the
+  // passive block: it is prepended to the user message on every turn of the
+  // session, including subagent turns.
+  acpMaxChars: Number(process.env.OPENCODE_MEMORY_ACP_MAX_CHARS ?? 1800),
+  acpCoreSlot: Number(process.env.OPENCODE_MEMORY_ACP_CORE_SLOT ?? 5),
+  // Soft archiving: dreamed entries unused for this long are archived (not
+  // deleted); archived entries are only hard-dropped past the retention
+  // window when the archive exceeds its cap.
+  maxUnusedDays: Number(process.env.OPENCODE_MEMORY_MAX_UNUSED_DAYS ?? 60),
+  archiveRetentionDays: Number(process.env.OPENCODE_MEMORY_ARCHIVE_RETENTION_DAYS ?? 180),
+  archiveCap: Number(process.env.OPENCODE_MEMORY_ARCHIVE_CAP ?? 500),
+  // Optional DREAM-only model ("providerID/modelID" or
+  // "providerID/modelID#variant"). Auto-DREAM on an antigravity-acp session
+  // is skipped entirely unless this is configured (see src/acp.ts).
+  dreamModel: process.env.OPENCODE_MEMORY_DREAM_MODEL,
   transcriptChars: Number(process.env.OPENCODE_MEMORY_TRANSCRIPT_CHARS ?? 12000),
   sweepIntervalMs: Number(process.env.OPENCODE_MEMORY_SWEEP_MS ?? 10 * 60 * 1000),
   sweepStartMs: Number(process.env.OPENCODE_MEMORY_SWEEP_START_MS ?? 20000),
@@ -29,7 +47,11 @@ export const CONFIG = {
   // abstention surfaces nothing beyond the core slot.
   rerank: process.env.OPENCODE_MEMORY_RERANK === "1",
   rerankCandidates: Number(process.env.OPENCODE_MEMORY_RERANK_CANDIDATES ?? 30),
-  rerankTimeoutMs: Number(process.env.OPENCODE_MEMORY_RERANK_TIMEOUT_MS ?? 4000),
+  // Measured live: a 6-candidate semantic rerank against a real provider takes
+  // well over 4s, and the old 4000ms default silently degraded every rerank to
+  // the lexical fallback. 8000ms keeps the fail-safe bounded without making
+  // the fallback the normal path.
+  rerankTimeoutMs: Number(process.env.OPENCODE_MEMORY_RERANK_TIMEOUT_MS ?? 8000),
   rerankCacheMs: Number(process.env.OPENCODE_MEMORY_RERANK_CACHE_MS ?? 60 * 1000),
   coreSlot: Number(process.env.OPENCODE_MEMORY_CORE_SLOT ?? 3),
   // Surface exposure bookkeeping is persisted at most once per entry per

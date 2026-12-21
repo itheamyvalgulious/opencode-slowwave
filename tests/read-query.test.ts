@@ -100,6 +100,26 @@ const CONTRACT: Array<{ name: string; text: string; query: string; expected: boo
   // accents: whole words match, folding is not introduced
   { name: "unicode words match", text: "Il caffè viene bevuto ogni mattina.", query: "caffè mattina", expected: true },
   { name: "accent folding not introduced", text: "Il caffè viene bevuto ogni mattina.", query: "caffe mattina", expected: false },
+
+  // inflections in the all-terms path (v2.1.1): the same explicit variant set
+  // the ranking path uses, applied in BOTH directions for multi-term queries.
+  { name: "plural query term matches a singular memory", text: "The service deploys every night.", query: "deploy every night", expected: true },
+  { name: "singular query term matches a plural memory", text: "The service deploy is safe.", query: "deploys safe", expected: true },
+  { name: "inflected token inside a multi-term query", text: "The user prefers tabs for this project.", query: "tab project", expected: true },
+  { name: "gerund matches its base form", text: "The build is networking all containers.", query: "network containers", expected: true },
+  { name: "participle matches its base form", text: "The suite tested every route.", query: "test every route", expected: true },
+  { name: "-ies plural matches a -y base", text: "The helper retries failed jobs.", query: "retry failed jobs", expected: true },
+  { name: "-y base matches an -ies plural", text: "The helper retry failed.", query: "retries failed", expected: true },
+  // The set is closed and parent/child only: two SIBLING inflections of the
+  // same lemma ("retried" vs "retries") do not bridge, exactly as in the
+  // ranking path (classifyMatch). No stemming, no lemmatiser.
+  { name: "sibling inflections do not bridge", text: "The helper retried the job.", query: "retries job", expected: false },
+
+  // ...and precision guards: morphology is a closed set, never a stemmer.
+  { name: "inflection never degrades into prefix matching", text: "The service deploys every night.", query: "deployment every night", expected: false },
+  { name: "inflection does not bridge unrelated stems", text: "The user prefers the Rust compiler.", query: "preference compiler", expected: false },
+  { name: "a one-letter word is never inflected into a match", text: "Rust is used as the compiler.", query: "a compiler", expected: false },
+  { name: "a two-letter word is never inflected into a match", text: "The user works as a runner.", query: "no runner", expected: false },
 ]
 
 describe("memory_read multi-term contract (issue #4)", () => {
@@ -187,5 +207,33 @@ describe("queryTermGroups grammar (documented, tested choices)", () => {
 
   test("accents are preserved, not folded", () => {
     expect(queryTermGroups("caffè caffè").map((g) => g.whole)).toEqual(["caffè"])
+  })
+})
+
+
+describe("multi-term inflections (v2.1.1)", () => {
+  test("the all-terms path applies the same variant set as the ranking path", () => {
+    const store = storeWith([
+      entry({ id: "plural", text: "The service deploys every night." }),
+      entry({ id: "singular", text: "The service deploy is safe." }),
+    ])
+    expect(readQuery(store, PROJ_A, { query: "deploy every night" }).map((e) => e.id)).toEqual(["plural"])
+    expect(readQuery(store, PROJ_A, { query: "deploys safe" }).map((e) => e.id)).toEqual(["singular"])
+  })
+
+  test("precision: never a prefix or stem match", () => {
+    const store = storeWith([
+      entry({ id: "x", text: "The service deploys every night." }),
+      entry({ id: "y", text: "Rust is used as the compiler." }),
+    ])
+    expect(readQuery(store, PROJ_A, { query: "deployment every night" })).toHaveLength(0)
+    expect(readQuery(store, PROJ_A, { query: "a compiler" })).toHaveLength(0)
+  })
+
+  test("CJK bigram matching is unchanged by the morphology rule", () => {
+    const store = storeWith([entry({ id: "cn", text: "网关重启之后必须先清理连接缓存" })])
+    expect(readQuery(store, PROJ_A, { query: "重启网关" }).map((e) => e.id)).toEqual(["cn"])
+    expect(readQuery(store, PROJ_A, { query: "网关 清理" }).map((e) => e.id)).toEqual(["cn"])
+    expect(readQuery(store, PROJ_A, { query: "重启 数据库" })).toHaveLength(0)
   })
 })

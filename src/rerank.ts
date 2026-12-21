@@ -5,7 +5,7 @@
 // means no orphan cleanup, no SESSION_TOOLS_DENY_ALL, and no session.delete.
 // The rerank cache, timeout fallback, and sensitivity filtering are preserved.
 
-import { norm, parseRerankAnswer, type RankedMemory } from "./core.js"
+import { norm, parseRerankAnswer, type RankedMemory } from "./core.ts"
 
 export const RERANK_TITLE = "memory-surfacing"
 

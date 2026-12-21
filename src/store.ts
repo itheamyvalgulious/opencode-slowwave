@@ -82,13 +82,36 @@ export type InProgress = {
 export type State = {
   sessions: Record<string, number>
   inProgress?: Record<string, InProgress>
+  // Session ids that already received the one-shot ACP L0 block (see
+  // src/acp.ts). Persisted so a restart cannot inject the block twice.
+  injectedSessions?: Record<string, number>
 }
 
 export async function getState(): Promise<State> {
   const state = await withLock(() => readJson<State>(STATE_FILE, { sessions: {}, inProgress: {} }))
   state.sessions = state.sessions ?? {}
   state.inProgress = state.inProgress ?? {}
+  state.injectedSessions = state.injectedSessions ?? {}
   return state
+}
+
+// Persist ONLY the ACP first-turn injection markers, merged into the freshest
+// state under a single lock.
+//
+// The injector must read state, await (session.get, store read, block render)
+// and then persist. Writing its whole snapshot back would erase a "sessions"
+// or "inProgress" marker that a consolidation wrote in that window. getState()
+// and saveState() each take the lock themselves, so this cannot be composed
+// from them without nesting (which would deadlock); the read-merge-write
+// therefore happens inline.
+export async function mergeInjectedSessions(injectedSessions: Record<string, number>): Promise<void> {
+  await withLock(async () => {
+    const state = await readJson<State>(STATE_FILE, { sessions: {}, inProgress: {} })
+    state.sessions = state.sessions ?? {}
+    state.inProgress = state.inProgress ?? {}
+    state.injectedSessions = { ...(state.injectedSessions ?? {}), ...injectedSessions }
+    await writeJson(STATE_FILE, state)
+  })
 }
 
 export async function saveState(state: State) {
