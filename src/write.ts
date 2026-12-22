@@ -24,7 +24,7 @@ import { extractJson, type Entry } from "./core.ts"
 import { cosineSimilarity, type EmbedFn } from "./embed.ts"
 import { tokenize } from "./fts.ts"
 import { redactMemorySecrets } from "./redact.ts"
-import { canonicalizeDir, isProjectVisible, type PathAliases } from "./scope.ts"
+import { canonicalizeDir, detectScopeLeak, isProjectVisible, type PathAliases } from "./scope.ts"
 import type { RecallLLM } from "./recall.ts"
 
 export type SessionTurn = { role: string; text?: string; tools?: unknown[]; ts?: number }
@@ -45,6 +45,8 @@ export type ExtractedMemory = {
   projectID?: string | null
   category?: string
   target_id?: string
+  /** Internal: 0-based chunk index (stripped before returning). */
+  chunk?: number
 }
 
 export type WriteOptions = {
@@ -71,6 +73,7 @@ export type ExtractResult = {
     dropped_duplicates: number
     dropped_self_duplicates: number
     max_output_ops: number
+    chunks: number
   }
 }
 
@@ -196,6 +199,99 @@ export function renderTranscript(
   }
 }
 
+const CHUNK_THRESHOLD_CHARS = 12000
+const TARGET_CHUNK_CHARS = 13000
+const MAX_CHUNKS = 4
+const MAX_CHUNK_CHARS = 14000
+
+/** Per-turn clipped blocks (no global budget): used for exhaustive chunking. */
+function fullTranscriptBlocks(turns: SessionTurn[]): string[] {
+  const list = (turns ?? []).filter((t) => t && typeof t.text === "string" && t.text.trim().length > 0)
+  const blocks: string[] = []
+  for (const turn of list) {
+    const role = String(turn.role ?? "assistant").toLowerCase()
+    const text = String(turn.text ?? "").trim()
+    let body = ""
+    if (role === "user") body = clip(text, USER_LIMIT)
+    else if (role === "assistant") body = clip(text, ROOT_CAUSE_RE.test(text) ? ASSISTANT_ROOT_CAUSE_LIMIT : ASSISTANT_LIMIT)
+    else if (role === "system") body = clip(text, 300)
+    else continue
+    blocks.push(role + ": " + body)
+    const tool = toolLine(turn.tools)
+    if (tool) blocks.push(tool)
+  }
+  return blocks
+}
+
+/**
+ * Split a long session into consecutive chunks so extraction is exhaustive
+ * instead of a random partial sample of one truncated window. Short sessions
+ * keep the single tiered excerpt (renderTranscript); longer ones are rendered
+ * without dropping turns and cut at turn boundaries (10k–14k target, <=4 chunks).
+ */
+export function splitTranscriptChunks(
+  turns: SessionTurn[],
+  opts?: { maxChars?: number; threshold?: number; targetChars?: number; maxChunks?: number },
+): { chunks: string[]; totalChars: number; truncated: boolean; shownTurns: number; totalTurns: number } {
+  const list = (turns ?? []).filter((t) => t && typeof t.text === "string" && t.text.trim().length > 0)
+  const threshold = opts?.threshold ?? CHUNK_THRESHOLD_CHARS
+  const blocks = fullTranscriptBlocks(turns)
+  const fullText = blocks.join("\n\n")
+  if (fullText.length <= threshold) {
+    const single = renderTranscript(turns, { maxChars: opts?.maxChars ?? 14000 })
+    return {
+      chunks: [single.text],
+      totalChars: single.chars,
+      truncated: single.truncated,
+      shownTurns: single.shownTurns,
+      totalTurns: single.totalTurns,
+    }
+  }
+  const target = opts?.targetChars ?? TARGET_CHUNK_CHARS
+  const maxChunks = Math.max(1, Math.min(opts?.maxChunks ?? MAX_CHUNKS, MAX_CHUNKS))
+  const nChunks = Math.min(maxChunks, Math.max(2, Math.ceil(fullText.length / target)))
+  const perChunk = Math.ceil(fullText.length / nChunks)
+  const groups: string[][] = []
+  let current: string[] = []
+  let currentLen = 0
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!
+    const remainingBlocks = blocks.length - i
+    const chunksLeft = nChunks - groups.length
+    const cost = (current.length ? 2 : 0) + block.length
+    const mustClose =
+      current.length > 0 &&
+      chunksLeft > 1 &&
+      (currentLen + cost > perChunk || remainingBlocks < chunksLeft)
+    if (mustClose) {
+      groups.push(current)
+      current = []
+      currentLen = 0
+    }
+    current.push(block)
+    currentLen += (current.length > 1 ? 2 : 0) + block.length
+  }
+  if (current.length) groups.push(current)
+  const chunks = groups.map((group, i) => {
+    const header =
+      "[TRANSCRIPT CHUNK " +
+      (i + 1) +
+      "/" +
+      groups.length +
+      " — extract ONLY durable facts evidenced in THIS chunk; never invent outcomes from other parts of the session]"
+    let body = group.join("\n\n")
+    if (body.length > MAX_CHUNK_CHARS) body = body.slice(0, MAX_CHUNK_CHARS) + " …"
+    return header + "\n\n" + body
+  })
+  return {
+    chunks,
+    totalChars: chunks.reduce((sum, c) => sum + c.length, 0),
+    truncated: false,
+    shownTurns: list.length,
+    totalTurns: list.length,
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Neighbour retrieval (vector-assisted)                               */
 /* ------------------------------------------------------------------ */
@@ -260,6 +356,16 @@ export async function findNeighbors(input: {
 
 const EXTRACTION_SYSTEM =
   "You maintain the long-term memory of a coding agent. Read ONE session excerpt and write the DURABLE facts that a future session needs. Reply with JSON only.\n\n" +
+  "GROUNDING (mandatory — unsupported output is a defect):\n" +
+  "- Every claim, number, path, command, error signature and root cause MUST be directly evidenced in the session excerpt you were given. Never guess or extrapolate.\n" +
+  "- 推测的根因不可作为事实写入，除非转录中有明确证据；不要猜测原因、补全未说出的结果或把推测当成事实。\n" +
+  "- Distinguish CONFIRMED decisions and verified findings from speculative plans/predictions: only record the former as facts; omit unverified guesses.\n" +
+  "- Do NOT narrate test runs or verification steps ('实测通过', '我测试了', '验证了…', '已跑通', '249MiB released'); record only the resulting durable rule/state.\n" +
+  "- Each memory must be ONE atomic rule/fact. Never merge two distinct rules into one statement; never include garbled, truncated or uncertain values (if a number/token is unclear, omit it).\n" +
+  "- Do NOT record session-state snapshots: what app is installed/logged in, current tab/node/selection, one-off runtime failure messages from this run, or disk/account quota inventories — unless it is a reusable configuration/contract. Record the resulting durable rule, root cause or contract instead.\n" +
+  "- Do NOT record plan/file inventories (line counts, section lists, file lists) or passing test runs; record only the durable decision, constraint or conclusion.\n" +
+  "- Ignore asides about unrelated projects; keep only facts belonging to THIS session's project or genuine cross-project rules.\n" +
+  "- Prefer explicit USER rules/preferences and verified root causes over raw measurement dumps: summarize a result table into its durable conclusion/contract, not a wall of numbers.\n\n" +
   "Extract (only what the excerpt explicitly shows):\n" +
   "(a) VERIFIED ROOT CAUSES: the exact error signature / log line / failing command AND why it happened. Keep commands, flags, ports, paths, model names and versions verbatim.\n" +
   "(b) EXPLICIT USER RULES, preferences and workflow constraints — including secondary decisions (commit splitting, push approval, banned tools, language/format rules).\n" +
@@ -267,18 +373,40 @@ const EXTRACTION_SYSTEM =
   "(d) Architecture / algorithm / design decisions WITH the reason, especially when a plausible alternative failed.\n\n" +
   "FORBIDDEN — such output is a defect:\n" +
   "- progress or status narration: 进行中, 待办, 已完成, 已提交, 已修复, 已回退, 下一步, pending, in progress, next step\n" +
-  "- git commit hashes or 'commit X pushed'\n" +
+  "- git commit hashes, 'commit X pushed', or current git HEAD/working-tree state snapshots\n" +
   "- 'the user asked to investigate X' / one-off task goals\n" +
   "- one-off verification narration ('实测通过', '249MiB released')\n" +
   "- restating an existing entry (see the existing list); only use UPDATE when the new text genuinely replaces it\n" +
+  "- multiple variants of the same rule: prefer coverage of DISTINCT durable rules over restating one rule\n" +
   "- anything not supported by the excerpt (never invent an outcome)\n\n" +
   "Write the RESULTING rule/state in the present tense, never a changelog of the work ('X was removed / added / fixed'). " +
   "Do NOT record file inventories, row/field counts, or 'artifact Y was produced' unless that path IS the contract the next session must use.\n" +
   "Each memory is ONE self-contained statement: a reader with no session context must understand it. Keep Chinese facts in Chinese; identifiers stay verbatim.\n" +
-  'scope "project" (+ projectID of THIS project) for anything repo/environment specific; scope "global" ONLY for rules/preferences/environment facts that apply to every project.\n' +
+  'scope "project" (+ projectID of THIS project) for anything repo/environment specific — including a lesson that mentions a repository path or project-specific artifact even if phrased generally; scope "global" ONLY for rules/preferences/environment facts that apply to every project.\n' +
   'If nothing durable exists, return {"memories": []}.'
 
 const CATEGORY_LIST = "user|project|workflow|preferences|decisions|environment|other"
+
+/** Sequential excerpt with the same 14k-char budget as the judge/production prompt. */
+function sessionExcerpt(turns: SessionTurn[]): string {
+  return (turns ?? [])
+    .filter((t) => t && typeof t.text === "string" && t.text.trim().length > 0)
+    .map((t) => `${t.role}: ${String(t.text).slice(0, 2500)}`)
+    .join("\n\n")
+    .slice(0, 14000)
+}
+
+const CURATION_SYSTEM =
+  "You curate the FINAL long-term memory operations extracted from ONE coding session. You receive the session excerpt and a pool of candidate memories. " +
+  "Return the durable memories (up to 8; typically 6-8 whenever the candidates contain that many distinct durable facts). " +
+  "You may merge true near-duplicates or lightly rewrite for clarity, but NEVER omit a distinct user rule/preference, verified root cause, concrete contract/constraint, " +
+  "or key environment/infrastructure fact that is evidenced in the excerpt. Prefer original candidate wording and keep every number, path, command, flag, port and error signature verbatim; " +
+  "never invent any fact, number or cause; keep Chinese in Chinese. " +
+  "DROP only candidates that are unsupported by the excerpt, are session-state snapshots (installed app, logged-in account, current selection, one-off runtime failure), " +
+  "are progress/verification/test narration, speculative, off-topic asides, or duplicates of another selected rule. " +
+  "Each memory must be ONE atomic self-contained statement in present tense. " +
+  'scope "project" for repo/environment-specific facts; "global" only for cross-project rules. ' +
+  'Reply with JSON only: {"memories":[{"action":"ADD","text":"...","scope":"project","category":"workflow"}]}'
 
 function existingBlock(neighbors: Entry[]): string {
   if (!neighbors.length) return "(none)"
@@ -298,10 +426,32 @@ function existingBlock(neighbors: Entry[]): string {
 }
 
 /**
- * Recover individual memory objects from a truncated/fenced response.
- * A long extraction can hit max_tokens mid-string, which makes the outer
- * `{"memories":[...]}` unparseable while every completed object is still
- * perfectly valid; losing them all would silently drop real knowledge.
+ * Parse a JSON-ish memory object. Reasoning models occasionally emit
+ * single-quoted keys/values (`'scope':'global'`); repair those instead of
+ * losing an entire chunk's extraction.
+ */
+function parseLooseJson(text: string): any | null {
+  try {
+    return JSON.parse(text)
+  } catch {
+    /* try repair */
+  }
+  const repaired = text
+    .replace(/([{,]\s*)'((?:[^'\\]|\\.)*)'(\s*:)/g, (_m, p1, p2, p3) => p1 + '"' + String(p2).replace(/"/g, '\\"') + '"' + p3)
+    .replace(/(:\s*)'((?:[^'\\]|\\.)*)'/g, (_m, p1, p2) => p1 + '"' + String(p2).replace(/"/g, '\\"') + '"')
+  try {
+    return JSON.parse(repaired)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Recover individual memory objects from a truncated/fenced/malformed
+ * response. A long extraction can hit max_tokens mid-string or contain a
+ * single-quoted field, which makes the outer `{"memories":[...]}` unparseable
+ * while every completed object is still valid; losing them all would silently
+ * drop real knowledge.
  */
 function salvageMemoryObjects(raw: string): unknown[] {
   const out: unknown[] = []
@@ -311,18 +461,18 @@ function salvageMemoryObjects(raw: string): unknown[] {
     const start = text.indexOf("{", index)
     if (start < 0) break
     let depth = 0
-    let inStr = false
+    let quote = ""
     let esc = false
     let end = -1
     for (let i = start; i < text.length; i++) {
       const ch = text[i]!
-      if (inStr) {
+      if (quote) {
         if (esc) esc = false
         else if (ch === "\\") esc = true
-        else if (ch === '"') inStr = false
+        else if (ch === quote) quote = ""
         continue
       }
-      if (ch === '"') inStr = true
+      if (ch === '"' || ch === "'") quote = ch
       else if (ch === "{") depth++
       else if (ch === "}") {
         depth--
@@ -333,13 +483,22 @@ function salvageMemoryObjects(raw: string): unknown[] {
       }
     }
     if (end < 0) break
-    try {
-      const obj = JSON.parse(text.slice(start, end + 1)) as Record<string, unknown>
-      if (obj && typeof obj.text === "string") out.push(obj)
-    } catch {
-      /* not a memory object */
+    const parsed = parseLooseJson(text.slice(start, end + 1))
+    let parsedAny = false
+    if (parsed && typeof parsed === "object") {
+      if (Array.isArray((parsed as any).memories)) {
+        parsedAny = true
+        for (const item of (parsed as any).memories) {
+          if (item && typeof item.text === "string") out.push(item)
+        }
+      } else if (typeof (parsed as any).text === "string") {
+        parsedAny = true
+        out.push(parsed)
+      }
     }
-    index = end + 1
+    // If the outer object itself was unparseable, advance past `{` only so
+    // nested memory objects are still salvaged one by one.
+    index = parsedAny ? end + 1 : start + 1
   }
   return out
 }
@@ -393,25 +552,216 @@ export function tokenOverlapRatio(a: string, b: string): number {
   return inter / Math.min(ta.size, tb.size)
 }
 
-/** Same-batch dedup: later operations that merely restate an earlier ADD are dropped. */
+const CONCRETE_ANCHOR_RE =
+  /`[^`]{2,80}`|https?:\/\/[^\s`"'）)]+|[\w.+-]+@[\w.-]+\.\w+|\b[A-Za-z0-9_-]+\.(?:com|org|net|io|cn|je|kg|dev|ai|app|edu|gov)\b|--[A-Za-z0-9_-]+|\/[A-Za-z0-9._~/-]{2,}|[A-Za-z]:\\[^\s]+|\b[A-Za-z_][A-Za-z0-9_]*\.(?:py|gd|ts|tsx|js|jsx|json|md|sh|ya?ml|toml|conf|ini|tex|pdf|log|txt|db|sqlite|html?|css|gguf|parquet|desktop)\b|\b[A-Za-z_][A-Za-z0-9_]*\(\)|\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b|\b[A-Za-z0-9_.-]*\d[A-Za-z0-9_.:-]*\b/g
+
+function concreteAnchorSet(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const match of String(text ?? "").matchAll(CONCRETE_ANCHOR_RE)) {
+    const token = match[0].replace(/[.,;:!?，。；：！？]+$/, "").toLowerCase()
+    if (token.length >= 1) out.add(token)
+  }
+  return out
+}
+
+export function concreteAnchorCount(text: string): number {
+  return concreteAnchorSet(text).size
+}
+
+/**
+ * Two texts can be near-duplicates only when their concrete anchors do not
+ * conflict: equal, or one anchor set is a subset of the other (same fact with
+ * an extra concrete detail). Distinct numbers/paths/commands are distinct facts
+ * even when the surrounding sentence template is identical.
+ */
+export function anchorsCompatible(a: string, b: string): boolean {
+  const sa = concreteAnchorSet(a)
+  const sb = concreteAnchorSet(b)
+  if (sa.size === 0 || sb.size === 0) return true
+  const aSubsetB = [...sa].every((x) => sb.has(x))
+  const bSubsetA = [...sb].every((x) => sa.has(x))
+  return aSubsetB || bSubsetA
+}
+
+/** Near-duplicate variants: keep the text carrying more concrete anchors (then longer). */
+function richerText(candidate: string, current: string): boolean {
+  const ca = concreteAnchorCount(candidate)
+  const cc = concreteAnchorCount(current)
+  if (ca !== cc) return ca > cc
+  return candidate.length > current.length
+}
+
+/** Same-batch dedup: near-duplicates collapse onto the richer statement. */
 export function dedupeOperations(ops: ExtractedMemory[]): ExtractedMemory[] {
   const out: ExtractedMemory[] = []
-  const adds: ExtractedMemory[] = []
+  const adds: Array<{ op: ExtractedMemory; outIndex: number }> = []
   for (const op of ops) {
     if (!op.text.trim()) continue
     const isAdd = op.action === "ADD"
-    const duplicate = adds.some((existing) => {
+    let dupIndex = -1
+    for (let i = 0; i < adds.length; i++) {
+      const existing = adds[i]!.op
       const a = normalizeForCompare(existing.text)
       const b = normalizeForCompare(op.text)
-      if (!a || !b) return false
-      if (a === b || a.includes(b) || b.includes(a)) return true
-      return tokenOverlapRatio(existing.text, op.text) >= 0.75
-    })
-    if (duplicate) continue
-    if (isAdd) adds.push(op)
+      if (!a || !b) continue
+      if (a === b) {
+        dupIndex = i
+        break
+      }
+      if (!anchorsCompatible(existing.text, op.text)) continue
+      if (a.includes(b) || b.includes(a)) {
+        dupIndex = i
+        break
+      }
+      if (tokenOverlapRatio(existing.text, op.text) >= 0.75) {
+        dupIndex = i
+        break
+      }
+    }
+    if (dupIndex >= 0) {
+      const existing = adds[dupIndex]!
+      if (isAdd && richerText(op.text, existing.op.text)) {
+        out[existing.outIndex] = op
+        adds[dupIndex] = { op, outIndex: existing.outIndex }
+      }
+      continue
+    }
+    if (isAdd) adds.push({ op, outIndex: out.length })
     out.push(op)
   }
   return out
+}
+
+const RULE_CUE_RE = /(用户|明确|要求|禁止|不得|必须|务必|不要|不能|不重|不重新|只允许|只应|仅允许|只跑|只执行|只保留|只需|改用|改为|避免|一律|须|never|must|always|prefer|preference|规则|规范)/i
+const CAUSE_CUE_RE = /(根因|原因|错误签名|报错|错误|失败|异常|不生效|无效|root cause|error|failed|exception|not found|无法)/i
+const SPECULATION_RE = /(推测|猜测|大概|也许|似乎|可能(?:会|是|由)|probably|maybe|might|未经证实|未验证|不排除)/i
+const STATE_SNAPSHOT_RE =
+  /(?:会话运行在|桌面可见图标|其中已安装|使用\s*Google\s*账号|通过\s*Google\s*Play\s*Games\s*登录|当前停在|当前选中|原出口为|当前出口|启动后弹出|点击\s*Update\s*Now|当前仅|本次(?:运行|会话)|已登录|正在运行|HEAD\s*(?:为|是|[:：])|工作区已|未提交的修改)/i
+const ACCOUNT_SNAPSHOT_RE =
+  /(?:账户.*(?:已有|额度|余额|到期)|到期\s*\d{4}[\/-]\d{1,2}|名额均为|免费\/付费\/套餐名额|可用\s*\d+\s*GB|盘位[:：])/i
+const INVENTORY_RE = /(?:（\s*\d+\s*行\s*）|\d+\s*行\s*）|§\d|总计划|目录结构|文件清单|共\s*\d+\s*行)/i
+const TEST_NARRATION_RE = /(?:实测通过|已跑通|验证通过|测试通过|已确认并|退出码\s*0|全部通过)/i
+const QUALITY_FLOOR = 1.5
+
+/** Deterministic quality score: concrete anchors + rules/root causes minus junk cues. */
+export function operationQualityScore(op: ExtractedMemory, chunkCount = 1): number {
+  const text = String(op.text ?? "")
+  let score = Math.min(concreteAnchorCount(text), 6) * 0.8
+  if (CAUSE_CUE_RE.test(text)) score += 1.8
+  if (RULE_CUE_RE.test(text)) score += 5.5
+  const category = String(op.category ?? "other").toLowerCase()
+  if (category === "preferences" || category === "user") score += 2.0
+  else if (category === "decisions" || category === "workflow") score += 0.4
+  score += (Math.min(text.length, 360) / 360) * 1.2
+  if (SPECULATION_RE.test(text)) score -= 1.6
+  if (STATE_SNAPSHOT_RE.test(text)) score -= 3.2
+  if (ACCOUNT_SNAPSHOT_RE.test(text)) score -= 6.5
+  if (INVENTORY_RE.test(text)) score -= 2.2
+  if (TEST_NARRATION_RE.test(text)) score -= 1.6
+  if (text.length > 480) score -= 0.8
+  if (op.action === "NOOP") score -= 5
+  if (op.action === "DELETE") score -= 1
+  if (chunkCount > 1 && typeof op.chunk === "number") {
+    // Mild earlier-chunk prior: the opening of a session carries the problem
+    // statement/constraints more often than late execution detail.
+    score += 0.4 * (1 - op.chunk / (chunkCount - 1))
+  }
+  return score
+}
+
+/**
+ * Prefer operations with strong concrete anchors (commands/paths/error
+ * signatures/numbers/user rules), then greedily de-prioritise restatements of
+ * an already selected rule so the final budget covers DISTINCT rules. Low
+ * quality ops (state snapshots, speculation, inventories) are dropped even
+ * when the model returned fewer than maxOps.
+ */
+export function rankOperations(ops: ExtractedMemory[], maxOps: number, chunkCount = 1): ExtractedMemory[] {
+  const scored = ops.map((op, index) => ({ op, index, score: operationQualityScore(op, chunkCount) }))
+  const remaining = scored.slice().sort((a, b) => b.score - a.score || a.index - b.index)
+  // Multi-chunk sessions: keep the majority of the budget for the opening
+  // chunk (problem statement, user rules) and cap later-chunk ops so late
+  // execution detail cannot crowd out the durable constraints.
+  const laterCap = chunkCount > 1 ? Math.max(2, maxOps - Math.ceil(maxOps * 0.6)) : maxOps
+  let laterSelected = 0
+  const selected: typeof scored = []
+  while (selected.length < maxOps && remaining.length > 0) {
+    let bestAt = -1
+    let bestValue = -Infinity
+    for (let i = 0; i < remaining.length; i++) {
+      const candidate = remaining[i]!
+      if (chunkCount > 1 && (candidate.op.chunk ?? 0) > 0 && laterSelected >= laterCap) continue
+      let overlap = 0
+      for (const chosen of selected) {
+        const ratio = tokenOverlapRatio(chosen.op.text, candidate.op.text)
+        if (ratio > overlap && anchorsCompatible(chosen.op.text, candidate.op.text)) overlap = ratio
+      }
+      const penalty = overlap >= 0.45 ? overlap * 4 : overlap >= 0.25 ? overlap : 0
+      const value = candidate.score - penalty
+      if (value > bestValue) {
+        bestValue = value
+        bestAt = i
+      }
+    }
+    if (bestAt < 0) break
+    const picked = remaining.splice(bestAt, 1)[0]!
+    if ((picked.op.chunk ?? 0) > 0) laterSelected++
+    selected.push(picked)
+  }
+  // If the opening chunk did not yield enough ops, fill the remaining slots
+  // from the deferred later-chunk ops.
+  while (selected.length < maxOps && remaining.length > 0) {
+    let bestAt = 0
+    let bestValue = -Infinity
+    for (let i = 0; i < remaining.length; i++) {
+      const candidate = remaining[i]!
+      let overlap = 0
+      for (const chosen of selected) {
+        const ratio = tokenOverlapRatio(chosen.op.text, candidate.op.text)
+        if (ratio > overlap && anchorsCompatible(chosen.op.text, candidate.op.text)) overlap = ratio
+      }
+      const penalty = overlap >= 0.45 ? overlap * 4 : overlap >= 0.25 ? overlap : 0
+      const value = candidate.score - penalty
+      if (value > bestValue) {
+        bestValue = value
+        bestAt = i
+      }
+    }
+    selected.push(remaining.splice(bestAt, 1)[0]!)
+  }
+  return selected
+    .filter((item) => item.score >= QUALITY_FLOOR)
+    .sort((a, b) => a.index - b.index)
+    .map((item) => item.op)
+}
+
+/**
+ * Deterministic scope stamping: a global op whose text names a repository path,
+ * deictic project reference or single-project artifact is repo-specific and
+ * must be stored as project knowledge for THIS session's project.
+ */
+function stampScope(
+  scopeRaw: "global" | "project",
+  text: string,
+  category: string,
+  canonicalDir: string,
+  directory: string,
+  pathAliases?: PathAliases,
+): { scope: "global" | "project"; projectID: string | null } | null {
+  let scope = scopeRaw
+  let projectID: string | null = scope === "project" ? canonicalDir || directory || null : null
+  if (scope === "global") {
+    const leak = detectScopeLeak({ scope: "global", text, category }, { pathAliases })
+    if (leak.leak) {
+      const target = canonicalDir || directory || leak.suggestedProjectID || ""
+      if (target) {
+        scope = "project"
+        projectID = target
+      }
+    }
+  }
+  if (scope === "project" && !projectID) return null
+  return { scope, projectID }
 }
 
 /* ------------------------------------------------------------------ */
@@ -434,7 +784,6 @@ export async function extractMemories(input: {
   const now = opts.now ?? Date.now()
   const directory = input.directory ?? input.track.canonical_directory ?? input.track.directory ?? ""
   const canonicalDir = canonicalizeDir(directory, { pathAliases: input.pathAliases })
-  const transcript = renderTranscript(input.track.turns ?? [], { maxChars: opts.transcriptChars ?? 14000 })
   const neighbors =
     input.neighbors ??
     (await findNeighbors({
@@ -447,83 +796,114 @@ export async function extractMemories(input: {
       now,
     }))
 
-  const prompt = [
+  const split = splitTranscriptChunks(input.track.turns ?? [], {
+    maxChars: opts.transcriptChars ?? 14000,
+    targetChars: TARGET_CHUNK_CHARS,
+    maxChunks: MAX_CHUNKS,
+  })
+  const chunks = split.chunks
+  const maxOps = opts.maxOutputOps ?? 8
+  const perChunkMax = Math.max(1, Math.min(maxOps, 8))
+
+  const baseLines = [
     "SESSION TITLE: " + String(input.track.title ?? "(untitled)"),
     "PROJECT DIRECTORY (canonical): " + (canonicalDir || "(unknown)"),
     "user turns: " + (input.track.turns ?? []).filter((t) => String(t.role) === "user").length +
       " / total turns: " + (input.track.turns ?? []).length,
-    "",
-    "SESSION EXCERPT:",
-    '"""',
-    transcript.text,
-    '"""',
-    "",
-    "EXISTING MEMORY (do not duplicate):",
-    existingBlock(neighbors),
-    "",
-    "Return JSON only. Schema:",
-    '{"memories":[{"action":"ADD","text":"...","scope":"project","category":"workflow"}]}',
-    "action: ADD | UPDATE (only with target_id of an existing entry it replaces) | NOOP.",
-    "category: " + CATEGORY_LIST + " (never status).",
-    'scope project entries MUST repeat projectID "' + canonicalDir + '".',
-  ].join("\n")
+  ]
+  const promptForChunk = (chunkText: string, index: number) =>
+    [
+      ...baseLines,
+      "",
+      "SESSION EXCERPT" + (chunks.length > 1 ? ` (chunk ${index + 1} of ${chunks.length})` : "") + ":",
+      '"""',
+      chunkText,
+      '"""',
+      "",
+      "EXISTING MEMORY (do not duplicate):",
+      existingBlock(neighbors),
+      "",
+      "Return JSON only. Schema:",
+      '{"memories":[{"action":"ADD","text":"...","scope":"project","category":"workflow"}]}',
+      "action: ADD | UPDATE (only with target_id of an existing entry it replaces) | NOOP.",
+      "category: " + CATEGORY_LIST + " (never status).",
+      'scope project entries MUST repeat projectID "' + canonicalDir + '".',
+      `List every distinct durable rule/fact evidenced in this excerpt (up to ${perChunkMax}); never repeat variants of one rule.`,
+      "Every claim must be directly evidenced in THIS excerpt; never guess root causes or turn speculative plans into decisions.",
+    ].join("\n")
 
-  const res = await input.callLLM({
-    messages: [
-      { role: "system", content: EXTRACTION_SYSTEM },
-      { role: "user", content: prompt },
-    ],
-    max_tokens: 8192,
-    temperature: 0,
-    json: true,
-    // Hash the prompt itself: a wording change must invalidate the cache, or a
-    // prompt improvement silently reuses yesterday's extraction.
-    cacheKey:
-      "write:v3:" + crypto.createHash("sha256").update(EXTRACTION_SYSTEM + "\u0000" + prompt).digest("hex").slice(0, 24),
-  })
+  const prompts = chunks.map((chunkText, i) => promptForChunk(chunkText, i))
+  const settled = await Promise.allSettled(
+    prompts.map((prompt) =>
+      input.callLLM({
+        messages: [
+          { role: "system", content: EXTRACTION_SYSTEM },
+          { role: "user", content: prompt },
+        ],
+        max_tokens: 8192,
+        temperature: 0,
+        json: true,
+        // Hash the prompt itself: a wording change must invalidate the cache, or a
+        // prompt improvement silently reuses yesterday's extraction. Identical
+        // chunk content -> identical cache key across runs.
+        cacheKey:
+          "write:v3:" + crypto.createHash("sha256").update(EXTRACTION_SYSTEM + "\u0000" + prompt).digest("hex").slice(0, 24),
+      }),
+    ),
+  )
+  const contents: string[] = []
+  let firstError: unknown = null
+  for (const outcome of settled) {
+    if (outcome.status === "fulfilled") contents.push(String(outcome.value?.content ?? ""))
+    else if (!firstError) firstError = outcome.reason
+  }
+  if (contents.length === 0 && firstError) throw firstError
 
-  const rawItems = parseMemories(res.content ?? "")
   const neighborIds = new Set(neighbors.map((entry) => entry.id))
   let droppedPollution = 0
-  let droppedDuplicates = 0
   const ops: ExtractedMemory[] = []
 
-  for (let i = 0; i < rawItems.length; i++) {
-    const item = rawItems[i] as Record<string, unknown>
-    if (!item || typeof item.text !== "string") continue
-    const text = redactMemorySecrets(String(item.text).replace(/\s+/g, " ").trim())
-    if (!text || text.length < 8) continue
-    const actionRaw = String(item.action ?? "ADD").toUpperCase()
-    const categoryRaw = String(item.category ?? "other").toLowerCase()
-    if (looksLikePollution(text, categoryRaw)) {
-      droppedPollution++
-      continue
-    }
-    const scope: "global" | "project" = item.scope === "project" ? "project" : "global"
-    const targetId = typeof item.target_id === "string" ? item.target_id : undefined
-    let action: ExtractedMemory["action"] =
-      actionRaw === "UPDATE" || actionRaw === "DELETE" || actionRaw === "NOOP" ? (actionRaw as ExtractedMemory["action"]) : "ADD"
-    if (action === "UPDATE" || action === "DELETE") {
-      if (!targetId || !neighborIds.has(targetId)) {
-        // A target we cannot see is a hallucinated id: keep the knowledge as ADD.
-        action = "ADD"
+  for (let chunkIndex = 0; chunkIndex < contents.length; chunkIndex++) {
+    const content = contents[chunkIndex]!
+    const rawItems = parseMemories(content)
+    for (let i = 0; i < rawItems.length; i++) {
+      const item = rawItems[i] as Record<string, unknown>
+      if (!item || typeof item.text !== "string") continue
+      const text = redactMemorySecrets(String(item.text).replace(/\s+/g, " ").trim())
+      if (!text || text.length < 8) continue
+      const actionRaw = String(item.action ?? "ADD").toUpperCase()
+      const categoryRaw = String(item.category ?? "other").toLowerCase()
+      if (looksLikePollution(text, categoryRaw)) {
+        droppedPollution++
+        continue
       }
+      const scopeRaw: "global" | "project" = item.scope === "project" ? "project" : "global"
+      const targetId = typeof item.target_id === "string" ? item.target_id : undefined
+      let action: ExtractedMemory["action"] =
+        actionRaw === "UPDATE" || actionRaw === "DELETE" || actionRaw === "NOOP" ? (actionRaw as ExtractedMemory["action"]) : "ADD"
+      if (action === "UPDATE" || action === "DELETE") {
+        if (!targetId || !neighborIds.has(targetId)) {
+          // A target we cannot see is a hallucinated id: keep the knowledge as ADD.
+          action = "ADD"
+        }
+      }
+      if (action === "NOOP") {
+        ops.push({ text, action: "NOOP", category: categoryRaw, chunk: chunkIndex })
+        continue
+      }
+      const category = categoryRaw === "status" ? "other" : categoryRaw
+      const stamped = stampScope(scopeRaw, text, category, canonicalDir, directory, input.pathAliases)
+      if (!stamped) continue
+      ops.push({
+        text,
+        action,
+        scope: stamped.scope,
+        projectID: stamped.projectID,
+        category,
+        ...(action === "UPDATE" || action === "DELETE" ? { target_id: targetId } : {}),
+        chunk: chunkIndex,
+      })
     }
-    if (action === "NOOP") {
-      ops.push({ text, action: "NOOP", category: categoryRaw })
-      continue
-    }
-    const category = categoryRaw === "status" ? "other" : categoryRaw
-    const projectID = scope === "project" ? canonicalDir || directory || null : null
-    if (scope === "project" && !projectID) continue
-    ops.push({
-      text,
-      action,
-      scope,
-      projectID,
-      category,
-      ...(action === "UPDATE" || action === "DELETE" ? { target_id: targetId } : {}),
-    })
   }
 
   // Store dedup: exact / near-exact restatements become NOOP (never a new copy).
@@ -537,7 +917,9 @@ export async function extractMemories(input: {
     const duplicate = neighbors.find((entry) => {
       const a = normalizeForCompare(entry.text)
       const b = normalizeForCompare(op.text)
-      if (a && b && (a === b || a.includes(b) || b.includes(a))) return true
+      if (a === b) return true
+      if (!anchorsCompatible(entry.text, op.text)) return false
+      if (a && b && (a.includes(b) || b.includes(a))) return true
       return tokenOverlapRatio(entry.text, op.text) >= 0.8
     })
     if (duplicate) {
@@ -549,25 +931,112 @@ export async function extractMemories(input: {
 
   const deduped = dedupeOperations(filtered)
   const selfDropped = filtered.length - deduped.length
-  const maxOps = opts.maxOutputOps ?? 6
-  const limited = deduped.slice(0, maxOps)
-
+  let totalLlmCalls = contents.length
+  let finalPool = deduped
+  if (deduped.length > 0) {
+    const candidates = deduped
+      .slice()
+      .sort(
+        (a, b) =>
+          operationQualityScore(b, chunks.length) - operationQualityScore(a, chunks.length) || a.text.length - b.text.length,
+      )
+      .slice(0, 20)
+    const candidateLines = candidates
+      .map((op, i) => `[${i + 1}] scope=${op.scope ?? "global"} category=${op.category ?? "other"}\n${op.text}`)
+      .join("\n\n")
+    const curatePrompt = [
+      "SESSION TITLE: " + String(input.track.title ?? "(untitled)"),
+      "PROJECT DIRECTORY (canonical): " + (canonicalDir || "(unknown)"),
+      "",
+      "SESSION EXCERPT (authoritative for grounding):",
+      '"""',
+      sessionExcerpt(input.track.turns ?? []),
+      '"""',
+      "",
+      "CANDIDATE MEMORIES (" + candidates.length + "):",
+      candidateLines,
+      "",
+      `Return JSON only with 6-${maxOps} final memories when available (never drop a distinct durable fact just for brevity):`,
+      '{"memories":[{"action":"ADD","text":"...","scope":"project","category":"workflow"}]}',
+      "Use ONLY facts from the candidates that are evidenced in the excerpt; drop noise/duplicates; keep exact identifiers.",
+    ].join("\n")
+    try {
+      const res = await input.callLLM({
+        messages: [
+          { role: "system", content: CURATION_SYSTEM },
+          { role: "user", content: curatePrompt },
+        ],
+        max_tokens: 4096,
+        temperature: 0,
+        json: true,
+        cacheKey:
+          "write:curate:v1:" +
+          crypto.createHash("sha256").update(CURATION_SYSTEM + "\u0000" + curatePrompt).digest("hex").slice(0, 24),
+      })
+      totalLlmCalls++
+      const rawCurated = parseMemories(res.content ?? "")
+      const strongAnchor = (token: string) => token.length >= 3 || /[a-z]/i.test(token)
+      const poolAnchors = new Set<string>()
+      for (const op of candidates) {
+        for (const anchor of concreteAnchorSet(op.text)) if (strongAnchor(anchor)) poolAnchors.add(anchor)
+      }
+      const curated: ExtractedMemory[] = []
+      for (const rawItem of rawCurated) {
+        const item = rawItem as Record<string, unknown>
+        if (!item || typeof item.text !== "string") continue
+        const text = redactMemorySecrets(String(item.text).replace(/\s+/g, " ").trim())
+        if (!text || text.length < 8) continue
+        const categoryRaw = String(item.category ?? "other").toLowerCase()
+        if (looksLikePollution(text, categoryRaw)) continue
+        const novelAnchor = Array.from(concreteAnchorSet(text)).some((a) => strongAnchor(a) && !poolAnchors.has(a))
+        if (novelAnchor) continue
+        const scopeRaw: "global" | "project" = item.scope === "project" ? "project" : "global"
+        const category = categoryRaw === "status" ? "other" : categoryRaw
+        const stamped = stampScope(scopeRaw, text, category, canonicalDir, directory, input.pathAliases)
+        if (!stamped) continue
+        curated.push({ text, action: "ADD", scope: stamped.scope, projectID: stamped.projectID, category })
+      }
+      if (curated.length > 0) {
+        // Keep the curator's cleaned/merged statements, then fill unused slots
+        // from the top-ranked candidate pool so distinct durable facts are not
+        // lost to over-eager brevity.
+        const combined = dedupeOperations(curated)
+        const rankedPool = rankOperations(deduped, maxOps, chunks.length)
+        for (const candidate of rankedPool) {
+          if (combined.length >= maxOps) break
+          const duplicate = combined.some((op) => {
+            const a = normalizeForCompare(op.text)
+            const b = normalizeForCompare(candidate.text)
+            if (a && b && (a === b || a.includes(b) || b.includes(a))) return true
+            return anchorsCompatible(op.text, candidate.text) && tokenOverlapRatio(op.text, candidate.text) >= 0.6
+          })
+          if (!duplicate) combined.push(candidate)
+        }
+        finalPool = combined
+      }
+    } catch (err) {
+      input.opts?.log?.("write curation failed; falling back to ranked candidates", { error: String(err) })
+    }
+  }
+  const finalDeduped = dedupeOperations(finalPool)
+  const limited = rankOperations(finalDeduped, maxOps, chunks.length).map(({ chunk: _chunk, ...rest }) => rest)
 
   return {
     operations: limited,
-    llm_calls: 1,
-    raw: String(res.content ?? "").slice(0, 4000),
+    llm_calls: totalLlmCalls,
+    raw: contents.join("\n").slice(0, 4000),
     meta: {
       directory,
       canonical_dir: canonicalDir,
-      transcript_chars: transcript.chars,
-      transcript_turns: transcript.shownTurns,
-      transcript_truncated: transcript.truncated,
+      transcript_chars: chunks.reduce((sum, chunk) => sum + chunk.length, 0),
+      transcript_turns: split.shownTurns,
+      transcript_truncated: split.truncated,
       neighbors: neighbors.length,
       dropped_pollution: droppedPollution,
       dropped_duplicates: droppedStoreDup,
       dropped_self_duplicates: selfDropped,
       max_output_ops: maxOps,
+      chunks: chunks.length,
     },
   }
 }

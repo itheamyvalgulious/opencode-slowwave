@@ -3,6 +3,95 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.2.0] - 2026-12-22
+
+### Fixed
+
+- **FTS5 score calibration**: `SqliteFtsIndex` no longer max-normalises bm25
+  scores (a single generic CJK bigram could score `1.0` and dominate fusion).
+  It now uses the same `raw / (raw + 6)` saturating calibration as `Bm25Index`
+  (`raw = max(0, -bm25())`). Recall `meta.lexical_engine` now reports the real
+  engine (`sqlite-fts5` / `bm25`, never `none`).
+- **Reranker precision**: an explicit LLM `{"selected":[]}` is respected and
+  never resurrected by a deterministic fallback; reranker timeout / error /
+  parse-error abstains instead of injecting blind top-2 candidates, logs an
+  always-visible `warn` (error + elapsed ms) and records `rerank_used=false`,
+  `rerank_status`, `rerank_error`, `rerank_ms`. The deterministic no-rerank
+  path now requires a genuinely strong calibrated signal (`dense >= 0.62 &&
+  lexical >= 0.25` or `hits >= 2 && lexical >= 0.55`), zero scope leak and at
+  least 2 distinct meaningful query tokens (max 2 selected).
+- **Query hygiene**: `<memory>...</memory>` envelopes are stripped from recall
+  queries before embedding/FTS, and texts containing wrapper tags are
+  stripped/skipped before embedding or caching.
+- **No empty LLM caching**: `recallCallLLM` never caches empty completions.
+- **Generous, consistent timeouts**: defaults are now `embedTimeoutMs=10000`
+  (primary 75% = 7500 ms, fallback remaining with 2500 ms floor, per-request
+  timeout 12000 ms, live recall `retries: 1`), `rerankTimeoutMs=20000`
+  (passed in full — embed time is no longer subtracted), `hookTimeoutMs=32000`
+  (auto-grows to `embed + rerank + 2000` unless explicitly set lower).
+  `embedTimeoutMs`, `rerankTimeoutMs`, `hookTimeoutMs` and `debug` are exposed
+  through `PluginOptions`, `parsePluginOptions`, `RuntimeConfig` and
+  `OPENCODE_MEMORY_*` env vars. Store lock wait budget increased to ~10 s.
+  Background consolidation / dedup LLM calls are bounded at 180 s.
+- **Embedder hardening**: `profile.dim` is honored (`opencode-go` = 3072) and
+  auto-populated from the first returned vector when configured as `0`; cache
+  keys honor the embedder's configured `maxChars`; wrong-width cache vectors
+  are ignored/pruned; permanent lexical lock-out after failures is replaced by
+  a 60 s cooldown recovery; cache `flush()` stays atomic and dirty-gated.
+- **Consolidation integrity**: `applyConsolidation` never overwrites
+  `store.summary` / `SUMMARY.md` (only `memory_dream` owns it). It passes
+  `pathAliases` into `consolidationEntries`, matches only `ACTIVE` entries,
+  defaults auto-extracted facts to `project` scope whenever `projectID` is
+  known (global only for clean cross-project rules), and dedups paraphrased
+  CN/EN duplicates via normalized CJK-bigram + Latin-token overlap `>= 0.55`
+  and optional vector cosine `>= 0.85`.
+- **Auto-consolidation bans**: per-session 120 s cooldown + message timestamp
+  progression check before queuing; all `state.json` writes go through locked
+  read-merge-write `updateState` (never clobbering `injectedSessions` or
+  concurrent sessions); `state.sessions[sessionID]` is persisted immediately
+  after `writeStore` succeeds.
+- **Scope isolation**: `detectScopeLeak` now catches `/home/<user>/<repo>`
+  and `/home/<user>/Apps/<app>` paths (mapping `/home/<user>/projects/<repo>`
+  through `pathAliases`), deictic project phrases (`该项目`/`本项目`/…) and
+  single-engagement markers (game-asset/Godot/pixel-art acceptance,
+  job-application tickets, browser handoff one-offs). Recall hard-excludes
+  global leaks naming a different project and penalises ambiguous leaks by
+  `-0.35` unless the query names the marker/topic.
+- **Dream**: rescope logic never promotes a project entry with an unmapped
+  repo path (e.g. `/home/ithea/attr-gamejam`) to global; D1 now merges
+  conservative same-scope/project/category near-duplicates (cosine `>= 0.86`,
+  or CJK-bigram/token overlap `>= 0.72` without vectors) with strict
+  near-duplicate instructions, golden-anchor preservation and `explicit`
+  provenance/max-weight retention; dead `clusterEntries` call removed.
+- **ACP first-turn injection after hot reload**: optional `isFirstTurn`
+  callback wired via session message history (`<= 1` message) skips an
+  existing multi-turn conversation and marks it checked; transient
+  `getSessionInfo` / `getState` failures no longer lock out retries; the
+  persisted `injectedSessions` marker is written even when turn-1
+  `buildBlock` abstains; `done` Set is capped at 2000 and
+  `mergeInjectedSessions` enforces `maxInjected` (default 1000); the
+  `<memory>` check now requires an actual `<memory>...</memory>` envelope.
+
+### Added
+
+- `tests/v32-prod-fixes.test.ts` (40 tests) covering FTS5 calibration against
+  the real host `store.json` fixture, reranker abstain/timeout/error/parse
+  semantics, timeout config, embedder dim/maxChars/cooldown/wrappers, locked
+  state merge, scope leaks, D1 merge + rescope guard, ACP reload behavior and
+  plugin wiring (warn visibility, empty-completion caching, full rerank budget).
+
+### Tests updated
+
+- `tests/v3-regressions.test.ts`: default timeout expectations updated to
+  `10000` / `20000` / `32000`; the stall E2E scenario now sets an explicit
+  short `rerankTimeoutMs`/`hookTimeoutMs` to test the deadline without waiting
+  out the generous production defaults; the options scenario seeds filler
+  memories so the strict calibrated deterministic selector has real signal.
+- `tests/dedup.test.ts`: `applyConsolidation` summary test now asserts the
+  summary is NOT overwritten.
+- `tests/v3-embed-profiles.test.ts`: `opencode-go` stats now include `3072-d`.
+- `tests/acp.test.ts`: an abstaining first turn now persists the checked marker.
+
 ## [3.1.0] - 2026-12-22
 
 ### Added

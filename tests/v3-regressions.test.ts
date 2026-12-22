@@ -243,12 +243,13 @@ describe("HIGH #4 runtime configuration", () => {
     expect(cfg.recallSubagents).toBe(true)
   })
 
-  test("defaults keep the reranker on and bound a chat turn", () => {
+  test("defaults keep the reranker on with generous time budgets", () => {
     const cfg = config.resolveRuntimeConfig({}, {})
     expect(cfg.recallRerank).toBe(true)
-    expect(cfg.rerankTimeoutMs).toBe(5000)
-    expect(cfg.hookTimeoutMs).toBe(6500)
-    expect(cfg.embedTimeoutMs).toBe(1500)
+    // v3.2: no stingy timeouts (was 5000 / 6500 / 1500).
+    expect(cfg.rerankTimeoutMs).toBe(20000)
+    expect(cfg.hookTimeoutMs).toBe(32000)
+    expect(cfg.embedTimeoutMs).toBe(10000)
   })
 })
 
@@ -495,7 +496,10 @@ describe("live plugin E2E", () => {
     expect(result.blockLen).toBeGreaterThan(0)
   })
 
-  test("a 12s provider stall returns control in <=5.5s through the real hook", () => {
+  test("a 12s provider stall returns control within the configured rerank deadline", () => {
+    // The stall scenario explicitly configures a 1200ms rerankTimeoutMs; the
+    // generous default is 20s, but an explicit shorter deadline must cut a
+    // 12s stalled provider promptly through the real hook.
     const result = runChild("stall")
     expect(result.ms).toBeLessThan(5500)
     expect(result.calls).toBe(1)

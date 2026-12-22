@@ -157,12 +157,14 @@ describe("createFirstTurnInjector", () => {
     expect(event.prompt.text).toBe(text)
   })
 
-  test("an empty block skips injection and does not mark the session", async () => {
+  test("an empty block skips injection but marks the session checked (v3.2)", async () => {
     const { deps, state } = fakeDeps({ buildBlock: async () => undefined })
     const inject = createFirstTurnInjector(deps)
     const event = { sessionID: "ses_4", prompt: { text: "hello" } }
     expect(await inject(event)).toBe(false)
-    expect(state.injectedSessions).toEqual({})
+    expect(event.prompt.text).toBe("hello")
+    // Persisted even on abstain so a plugin reload never retries on later turns.
+    expect(state.injectedSessions).toEqual({ ses_4: 1234 })
   })
 
   test("concurrent first prompts inject exactly once", async () => {

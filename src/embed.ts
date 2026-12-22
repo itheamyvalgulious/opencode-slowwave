@@ -45,6 +45,8 @@ export const EMBED_BATCH_SIZE = 8
 export const OPENAI_BATCH_SIZE = 32
 export const EMBED_CACHE_FILE = path.join(DATA_DIR, "embeddings.json")
 export const DEFAULT_KEEP_ALIVE = "2m"
+export const DEFAULT_REQUEST_TIMEOUT_MS = 12_000
+export const EMBED_RECOVERY_COOLDOWN_MS = 60_000
 
 // Cloudflare fronts opencode.ai and rejects the default undici/Bun UA with
 // HTTP 1010 ("browser signature banned"). A plain browser UA is required.
@@ -109,6 +111,8 @@ export type EmbedOptions = {
   fetchImpl?: typeof fetch
   /** Give up on the provider after this many consecutive batch failures. */
   maxConsecutiveFailures?: number
+  /** v3.2: after entering lexical mode, retry the network after this cooldown (default 60s). */
+  cooldownMs?: number
   log?: (message: string, extra?: Record<string, unknown>) => void
   /** v3.1: transport. "ollama" (default, backward compatible) or "openai". */
   type?: EmbedTransport
@@ -134,8 +138,21 @@ export interface EmbeddingCacheFile {
   vectors: Record<string, { t: string; v: number[] }>
 }
 
+const MEMORY_ENVELOPE_RE = /<memory>[\s\S]*?<\/memory>/gi
+const MEMORY_TAG_RE = /<\/?memory>/gi
+
+/** Remove `<memory>...</memory>` envelopes / stray tags from text. */
+export function stripMemoryEnvelope(text: string): string {
+  return String(text ?? "").replace(MEMORY_ENVELOPE_RE, " ").replace(MEMORY_TAG_RE, " ")
+}
+
+/** True when text carries an actual `<memory>` wrapper tag. */
+export function hasMemoryWrapper(text: string): boolean {
+  return /<\/?memory>/i.test(String(text ?? ""))
+}
+
 export function normalizeForEmbed(text: string): string {
-  return String(text ?? "")
+  return stripMemoryEnvelope(String(text ?? ""))
     .normalize("NFKC")
     .replace(/[\r\n\t]+/g, " ")
     .replace(/[ ]{2,}/g, " ")
@@ -198,6 +215,7 @@ export type EmbedCache = {
   put(text: string, vec: number[]): void
   flush(force?: boolean): void
   size(): number
+  setDim?(dim: number): void
 }
 
 /** One cache file per profile: independent widths, independent flush cost. */
@@ -212,6 +230,7 @@ export function createEmbedCache(opts?: {
   file?: string | null
   model?: string
   dim?: number
+  maxChars?: number
   profile?: string
   log?: (message: string, extra?: Record<string, unknown>) => void
 }): EmbedCache {
@@ -219,13 +238,31 @@ export function createEmbedCache(opts?: {
   const file =
     baseFile === null || baseFile === undefined ? (baseFile ?? null) : profileCacheFile(baseFile, opts?.profile)
   const model = opts?.model ?? EMBED_MODEL
-  const dim = opts?.dim ?? EMBED_DIM
+  let expectedDim = opts && opts.dim !== undefined ? opts.dim : EMBED_DIM
+  const maxChars = opts?.maxChars ?? EMBED_MAX_CHARS
   const profile = opts?.profile
   const namespace = profile ? profile + ":" + model : undefined
   let cache: EmbeddingCacheFile | null = null
   let dirty = false
 
-  const keyOf = (text: string): string => (namespace ? namespace + ":" + embeddingKey(text) : embeddingKey(text))
+  const keyOf = (text: string): string | undefined => {
+    const cleaned = truncateForEmbed(text, maxChars)
+    if (!cleaned) return undefined
+    const key = embeddingKey(cleaned, maxChars)
+    return namespace ? namespace + ":" + key : key
+  }
+
+  function pruneMismatched(current: EmbeddingCacheFile): number {
+    let pruned = 0
+    for (const [key, entry] of Object.entries(current.vectors)) {
+      const vec = entry?.v
+      if (!Array.isArray(vec) || vec.length === 0 || (expectedDim > 0 && vec.length !== expectedDim)) {
+        delete current.vectors[key]
+        pruned++
+      }
+    }
+    return pruned
+  }
 
   function load(): EmbeddingCacheFile {
     if (cache) return cache
@@ -235,14 +272,15 @@ export function createEmbedCache(opts?: {
         // Namespaced keys make a stale header harmless: a vector of the wrong
         // width is rejected per-entry on read instead of nuking the file.
         if (parsed && parsed.vectors && typeof parsed.vectors === "object") {
-          cache = { ...parsed, model: parsed.model ?? model, dim: parsed.dim ?? dim, vectors: parsed.vectors }
+          cache = { ...parsed, model: parsed.model ?? model, dim: parsed.dim ?? expectedDim, vectors: parsed.vectors }
+          if (expectedDim > 0 && pruneMismatched(cache) > 0) dirty = true
           return cache
         }
       } catch {
         /* corrupt cache -> start fresh; the file is replaced on the next flush */
       }
     }
-    cache = { model, dim, updatedAt: Date.now(), vectors: {} }
+    cache = { model, dim: expectedDim, updatedAt: Date.now(), vectors: {} }
     return cache
   }
 
@@ -256,7 +294,7 @@ export function createEmbedCache(opts?: {
     }
     current.updatedAt = Date.now()
     current.model = model
-    current.dim = dim
+    current.dim = expectedDim
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true })
       const tmp = file + ".tmp"
@@ -270,23 +308,44 @@ export function createEmbedCache(opts?: {
 
   return {
     get(text: string) {
-      const hit = load().vectors[keyOf(text)]?.v
+      const key = keyOf(text)
+      if (!key) return undefined
+      const current = load()
+      const entry = current.vectors[key]
+      const hit = entry?.v
       if (!hit) return undefined
-      // Per-entry width guard: a vector of another model's width is a miss.
-      if (dim > 0 && hit.length !== dim) return undefined
+      // Per-entry width guard: a vector of another model's width is pruned as a miss.
+      if (expectedDim > 0 && hit.length !== expectedDim) {
+        delete current.vectors[key]
+        dirty = true
+        return undefined
+      }
       return hit
     },
     put(text: string, vec: number[]) {
-      load().vectors[keyOf(text)] = { t: truncateForEmbed(text), v: vec }
+      const key = keyOf(text)
+      if (!key) return
+      if (!Array.isArray(vec) || vec.length === 0) return
+      if (expectedDim > 0 && vec.length !== expectedDim) return
+      load().vectors[key] = { t: truncateForEmbed(text, maxChars), v: vec }
       dirty = true
     },
     flush,
     size() {
       return Object.keys(load().vectors).length
     },
+    setDim(next: number) {
+      if (!(next > 0) || expectedDim === next) return
+      expectedDim = next
+      const current = load()
+      if (current.dim !== next) {
+        current.dim = next
+        dirty = true
+      }
+      if (pruneMismatched(current) > 0) dirty = true
+    },
   }
 }
-
 
 // ---------------------------------------------------------------------------
 // OAuth credential (OpenCode SQLite store, read-only)
@@ -592,6 +651,8 @@ export type Embedder = {
   flush: () => void
   /** v3.1: which provider/model is live (token-free, safe to log). */
   describe?: () => EmbedderDescription
+  /** v3.2: profile/provider that most recently produced vectors. */
+  providerUsed?: () => string
 }
 
 /**
@@ -603,21 +664,23 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
   const env = opts.env ?? process.env
   const url = type === "openai" ? normalizeOpenAiEmbedUrl(opts.url) : normalizeEmbedUrl(opts.url ?? OLLAMA_EMBED_URL)
   const model = opts.model ?? (type === "openai" ? OPENAI_EMBED_MODEL : EMBED_MODEL)
-  const dim = opts.dim ?? (type === "ollama" ? EMBED_DIM : 0)
+  let activeDim = opts.dim !== undefined ? Math.max(0, Math.trunc(opts.dim || 0)) : type === "ollama" ? EMBED_DIM : 0
   const maxChars = opts.maxChars ?? EMBED_MAX_CHARS
   const batchCap = type === "openai" ? OPENAI_BATCH_SIZE : EMBED_BATCH_SIZE
   const batchSize = Math.max(1, Math.min(opts.batchSize ?? batchCap, batchCap))
-  const timeoutMs = opts.timeoutMs ?? 60_000
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
   const retries = opts.retries ?? 2
   const fetchImpl = opts.fetchImpl ?? fetch
   const maxFailures = opts.maxConsecutiveFailures ?? 2
+  const cooldownMs = opts.cooldownMs ?? EMBED_RECOVERY_COOLDOWN_MS
   const cache =
     opts.cache === false
       ? null
       : createEmbedCache({
           ...(opts.cacheFile !== undefined ? { file: opts.cacheFile } : {}),
           model,
-          dim,
+          dim: activeDim,
+          maxChars,
           profile: opts.profile,
           log: opts.log,
         })
@@ -633,15 +696,17 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
   let mode: EmbedderMode = type
   let lastError: string | undefined
   let consecutiveFailures = 0
+  let cooldownUntil = 0
+  let lastProviderUsed = opts.profile ?? type
 
   const runBatch = async (slice: string[]): Promise<number[][]> => {
     if (type === "openai") {
-      return openaiEmbedBatch(slice, { url, model, dim, maxChars, timeoutMs, retries, fetchImpl, ...auth })
+      return openaiEmbedBatch(slice, { url, model, dim: activeDim, maxChars, timeoutMs, retries, fetchImpl, ...auth })
     }
     return ollamaEmbedBatch(slice, {
       url,
       model,
-      dim,
+      dim: activeDim,
       maxChars,
       timeoutMs,
       retries,
@@ -656,26 +721,54 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
     const out: number[][] = new Array(list.length)
     const missing: Array<{ idx: number; text: string }> = []
     for (let i = 0; i < list.length; i++) {
-      const hit = cache?.get(list[i]!)
+      const prepared = truncateForEmbed(String(list[i] ?? ""), maxChars)
+      if (!prepared) {
+        out[i] = []
+        continue
+      }
+      const hit = cache?.get(prepared)
       if (hit) out[i] = hit
-      else missing.push({ idx: i, text: list[i]! })
+      else missing.push({ idx: i, text: prepared })
     }
     if (missing.length === 0) return out
     if (mode === "lexical") {
-      for (const m of missing) out[m.idx] = []
-      return out
+      if (cooldownUntil > 0 && Date.now() >= cooldownUntil) {
+        mode = type
+        consecutiveFailures = 0
+        cooldownUntil = 0
+        opts.log?.("dense embeddings retrying after cooldown", { provider: opts.profile ?? type })
+      } else {
+        for (const m of missing) out[m.idx] = []
+        return out
+      }
     }
     for (let start = 0; start < missing.length; start += batchSize) {
       const slice = missing.slice(start, start + batchSize)
       try {
         const vectors = await runBatch(slice.map((m) => m.text))
         for (let j = 0; j < slice.length; j++) {
-          const rounded = roundVec(vectors[j]!)
+          const rawVec = vectors[j]
+          if (!rawVec || rawVec.length === 0) {
+            out[slice[j]!.idx] = []
+            continue
+          }
+          const rounded = roundVec(rawVec)
+          if (activeDim === 0 && rounded.length > 0) {
+            activeDim = rounded.length
+            cache?.setDim?.(activeDim)
+          }
+          if (activeDim > 0 && rounded.length !== activeDim) {
+            out[slice[j]!.idx] = []
+            continue
+          }
           out[slice[j]!.idx] = rounded
           cache?.put(slice[j]!.text, rounded)
         }
-        cache?.flush(true)
+        cache?.flush()
         consecutiveFailures = 0
+        mode = type
+        cooldownUntil = 0
+        lastProviderUsed = opts.profile ?? type
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err)
         consecutiveFailures++
@@ -686,6 +779,11 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
         for (const m of slice) out[m.idx] = []
         if (consecutiveFailures >= maxFailures) {
           mode = "lexical"
+          cooldownUntil = Date.now() + cooldownMs
+          opts.log?.("dense embeddings paused; will retry after cooldown", {
+            provider: opts.profile,
+            cooldownMs,
+          })
           break
         }
       }
@@ -717,7 +815,10 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
   }
 
   function scheduleWarm(texts: string[]): void {
-    for (const text of texts) if (text && !cache?.get(text)) warmQueue.add(text)
+    for (const raw of texts) {
+      const text = truncateForEmbed(String(raw ?? ""), maxChars)
+      if (text && !cache?.get(text)) warmQueue.add(text)
+    }
     if (warming || warmTimer || warmQueue.size === 0) return
     warmScheduled++
     warmTimer = setTimeout(() => {
@@ -727,15 +828,23 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
     ;(warmTimer as { unref?: () => void }).unref?.()
   }
 
-  const cached = (texts: string[]): number[][] => texts.map((text) => cache?.get(text) ?? [])
-  const missing = (texts: string[]): string[] => texts.filter((text) => !cache?.get(text))
+  const cached = (texts: string[]): number[][] =>
+    texts.map((text) => {
+      const prepared = truncateForEmbed(String(text ?? ""), maxChars)
+      return prepared ? cache?.get(prepared) ?? [] : []
+    })
+  const missing = (texts: string[]): string[] =>
+    texts.filter((text) => {
+      const prepared = truncateForEmbed(String(text ?? ""), maxChars)
+      return !!prepared && !cache?.get(prepared)
+    })
 
   const embedForRecall: Embedder["embedForRecall"] = async (texts, o = {}) => {
     const list = texts.map((t) => String(t))
     if (o.syncAll === true) return embed(list)
     const out: number[][] = new Array(list.length)
     const budget = Math.max(0, o.syncBudget ?? 4)
-    const timeoutMs = o.timeoutMs ?? 1500
+    const timeoutMs = o.timeoutMs ?? 10_000
     const head = list[0] ?? ""
     const rest = list.slice(1)
     for (let i = 0; i < rest.length; i++) out[i + 1] = cache?.get(rest[i]!) ?? []
@@ -774,17 +883,17 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
     mode: () => mode,
     lastError: () => lastError,
     cacheSize: () => (cache ? cache.size() : 0),
-    flush: () => cache?.flush(true),
+    flush: () => cache?.flush(),
     describe: () => ({
       provider: opts.profile ?? type,
       type,
       model,
       url,
-      dim: dim || undefined,
+      dim: activeDim || undefined,
     }),
+    providerUsed: () => lastProviderUsed,
   }
 }
-
 
 // ---------------------------------------------------------------------------
 // Profile switching + automatic fallback
@@ -884,6 +993,7 @@ export function createProfiledEmbedder(
   const fallback = fallbackUsable ? buildProfileEmbedder(fallbackName, profiles[fallbackName]!, opts) : undefined
   const fallbackLabel = fallbackUsable ? fallbackName : undefined
   let primaryHealthy = true
+  let lastProviderUsed = activeName
 
   const describe = (): EmbedderDescription => {
     const base = active.describe?.() ?? { provider: activeName, type: "ollama" as const, model: "" }
@@ -902,6 +1012,7 @@ export function createProfiledEmbedder(
     }
     if (gapCount(primary, list.length) === 0) {
       primaryHealthy = true
+      lastProviderUsed = activeName
       return primary
     }
     primaryHealthy = false
@@ -928,21 +1039,29 @@ export function createProfiledEmbedder(
       })
     }
     const out: number[][] = new Array(list.length)
+    let secondaryUsed = false
     for (let i = 0; i < list.length; i++) {
       const first = primary[i]
-      out[i] = first && first.length > 0 ? first : (secondary[i] ?? [])
+      if (first && first.length > 0) out[i] = first
+      else {
+        out[i] = secondary[i] ?? []
+        if (out[i]!.length > 0) secondaryUsed = true
+      }
     }
+    if (secondaryUsed && fallbackLabel) lastProviderUsed = fallbackLabel
+    else lastProviderUsed = activeName
     return out
   }
 
   const embedForRecall: Embedder["embedForRecall"] = async (texts, o = {}) => {
     const list = (texts ?? []).map((t) => String(t))
     if (list.length === 0) return []
-    const budget = Math.max(200, o.timeoutMs ?? cfg.embedTimeoutMs ?? 1500)
+    const budget = Math.max(200, o.timeoutMs ?? cfg.embedTimeoutMs ?? 10_000)
     const started = Date.now()
-    // With a fallback configured the primary only gets ~60% of the budget, so
-    // primary-timeout + fallback still lands inside the live recall deadline.
-    const primaryBudget = fallback ? Math.max(150, Math.round(budget * 0.6)) : budget
+    // With a fallback configured the primary gets 75% of the budget and the
+    // fallback keeps the remaining time (with a generous 2500ms floor), so a
+    // stalled primary never starves the fallback.
+    const primaryBudget = fallback ? Math.max(150, Math.round(budget * 0.75)) : budget
     let primary: number[][] = []
     try {
       primary = await active.embedForRecall(list, { ...o, timeoutMs: primaryBudget })
@@ -957,9 +1076,10 @@ export function createProfiledEmbedder(
     const headMissing = !primary[0] || primary[0]!.length === 0
     const wantsAll = o.syncAll === true && gapCount(primary, list.length) > 0
     primaryHealthy = !headMissing
+    if (!headMissing) lastProviderUsed = activeName
     if (!fallback || (!headMissing && !wantsAll)) return padVectors(primary, list.length)
 
-    const remaining = Math.max(250, budget - (Date.now() - started))
+    const remaining = Math.max(2500, budget - (Date.now() - started))
     log?.("embedding fallback engaged during recall", {
       from: activeName,
       to: fallbackLabel,
@@ -976,10 +1096,16 @@ export function createProfiledEmbedder(
       return padVectors(primary, list.length)
     }
     const out: number[][] = new Array(list.length)
+    let secondaryUsed = false
     for (let i = 0; i < list.length; i++) {
       const first = primary[i]
-      out[i] = first && first.length > 0 ? first : (secondary[i] ?? [])
+      if (first && first.length > 0) out[i] = first
+      else {
+        out[i] = secondary[i] ?? []
+        if (out[i]!.length > 0) secondaryUsed = true
+      }
     }
+    if (secondaryUsed && fallbackLabel) lastProviderUsed = fallbackLabel
     return out
   }
 
@@ -1029,6 +1155,7 @@ export function createProfiledEmbedder(
       fallback?.flush()
     },
     describe,
+    providerUsed: () => lastProviderUsed,
   }
 }
 
@@ -1051,13 +1178,13 @@ function buildProfileEmbedder(
     keepAlive: profile.keepAlive ?? DEFAULT_KEEP_ALIVE,
     numGpu: profile.numGpu,
     headers: profile.headers,
-    dim: type === "openai" ? 0 : EMBED_DIM,
+    dim: profile.dim && profile.dim > 0 ? profile.dim : type === "openai" ? 0 : EMBED_DIM,
     cache: opts.cache,
     ...(opts.cacheFile !== undefined ? { cacheFile: opts.cacheFile } : {}),
     fetchImpl: opts.fetchImpl,
     env: opts.env,
-    retries: opts.retries,
-    timeoutMs: opts.requestTimeoutMs ?? 8000,
+    retries: opts.retries ?? 1,
+    timeoutMs: opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
     log: opts.log,
   })
 }

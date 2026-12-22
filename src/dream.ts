@@ -34,7 +34,7 @@ import { emptyStore, normalizeCategory, type Entry, type Store } from "./core.ts
 import { cosineSimilarity, type EmbedFn } from "./embed.ts"
 import { tokenize } from "./fts.ts"
 import { redactMemorySecrets } from "./redact.ts"
-import { canonicalizeDir, detectScopeLeak, type PathAliases } from "./scope.ts"
+import { canonicalizeDir, detectScopeLeak, isUnmappedRepoPath, type PathAliases } from "./scope.ts"
 import { extractMemories, looksLikePollution, type SessionTrack } from "./write.ts"
 import type { RecallLLM } from "./recall.ts"
 
@@ -196,12 +196,10 @@ function clusterEntries(entries: DreamEntry[], vectors: Map<string, number[]>, t
 }
 
 /**
- * D2 merge candidates. Semantic clusters (same canonical project + scope,
- * cosine >= threshold) are complemented by same-project TOPIC clusters that
- * share most of their vocabulary: the five overlapping GRPO notes of one
- * project must synthesize into ONE crisp takeaway even when their vectors sit
- * just above the cosine gate. Global entries are never topic-merged (unrelated
- * rules often share generic vocabulary).
+ * D2 merge candidates: focused same-project pairs (semantic cosine OR shared
+ * topic vocabulary) so the merger can synthesize overlapping entries without
+ * being handed a giant heterogeneous cluster. Global entries are only paired
+ * semantically (unrelated rules often share generic vocabulary).
  */
 export function mergeableClusters(
   entries: DreamEntry[],
@@ -209,45 +207,142 @@ export function mergeableClusters(
   threshold: number,
   max: number,
 ): Array<{ ids: string[]; kind: "duplicate" | "overlap" }> {
-  const semantic = clusterEntries(entries, vectors, threshold)
-  const topic: Array<{ ids: string[]; kind: "duplicate" | "overlap" }> = []
-  const byProject = new Map<string, DreamEntry[]>()
+  type Pair = { a: string; b: string; score: number; kind: "duplicate" | "overlap" }
+  const buckets = new Map<string, DreamEntry[]>()
   for (const entry of entries) {
-    if (entry.scope !== "project" || !entry.projectID) continue
-    const key = entry.projectID + "|" + String(entry.category ?? "other")
-    const list = byProject.get(key) ?? []
+    if (entry.scope === "project" && !entry.projectID) continue
+    const key = entry.scope === "project" ? "project:" + entry.projectID : "global"
+    const list = buckets.get(key) ?? []
     list.push(entry)
-    byProject.set(key, list)
+    buckets.set(key, list)
   }
-  for (const list of byProject.values()) {
-    const used = new Set<string>()
+  const pairs: Pair[] = []
+  for (const [bucket, list] of buckets) {
     for (let i = 0; i < list.length; i++) {
-      const a = list[i]!
-      if (used.has(a.id)) continue
-      const group = [a.id]
       for (let j = i + 1; j < list.length; j++) {
+        const a = list[i]!
         const b = list[j]!
-        if (used.has(b.id)) continue
-        if (tokenOverlap(a.text, b.text) >= 0.4) {
-          group.push(b.id)
-          used.add(b.id)
+        const va = vectors.get(a.id)
+        const vb = vectors.get(b.id)
+        const cosine = va && vb ? cosineSimilarity(va, vb) : 0
+        const overlap = tokenOverlap(a.text, b.text)
+        let hit = false
+        let score = 0
+        if (cosine >= threshold) {
+          hit = true
+          score = cosine + overlap * 0.2
+        } else if (
+          bucket.startsWith("project:") &&
+          String(a.category ?? "other") === String(b.category ?? "other") &&
+          overlap >= 0.4
+        ) {
+          hit = true
+          score = overlap + cosine * 0.2
         }
-      }
-      if (group.length >= 2) {
-        used.add(a.id)
-        topic.push({ ids: group, kind: "overlap" })
+        if (!hit) continue
+        pairs.push({
+          a: a.id,
+          b: b.id,
+          score,
+          kind: overlap >= 0.55 || cosine >= 0.9 ? "duplicate" : "overlap",
+        })
       }
     }
   }
-  const seen = new Set(semantic.map((cluster) => [...cluster.ids].sort().join("|")))
-  const merged = [...semantic]
-  for (const cluster of topic) {
-    const key = [...cluster.ids].sort().join("|")
-    if (seen.has(key)) continue
-    seen.add(key)
-    merged.push(cluster)
+  pairs.sort((x, y) => y.score - x.score || (x.a + "|" + x.b).localeCompare(y.a + "|" + y.b))
+  const clusters: Array<{ ids: string[]; kind: "duplicate" | "overlap" }> = []
+  const used = new Set<string>()
+  for (const pair of pairs) {
+    if (clusters.length >= max) break
+    if (used.has(pair.a) || used.has(pair.b)) continue
+    used.add(pair.a)
+    used.add(pair.b)
+    clusters.push({ ids: [pair.a, pair.b], kind: pair.kind })
   }
-  return merged.slice(0, max)
+  return clusters
+}
+
+const GOLDEN_ANCHOR_RE =
+  /`[^`]{2,80}`|--[A-Za-z0-9_-]+|\/[A-Za-z0-9._~/-]{2,}|[A-Za-z]:\\[^\s]+|\b[A-Za-z_][A-Za-z0-9_]*\.(?:py|gd|ts|tsx|js|jsx|json|md|sh|ya?ml|toml|conf|ini|tex|pdf|log|txt|db|sqlite|html?|css)\b|\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b|\b[A-Za-z0-9_.-]*\d[A-Za-z0-9_.:-]*\b/g
+
+/** Distinct "golden anchors": numbers, paths, ports, flags, filenames/identifiers. */
+export function goldenAnchors(text: string): string[] {
+  const out = new Set<string>()
+  for (const match of String(text ?? "").matchAll(GOLDEN_ANCHOR_RE)) {
+    const token = match[0].replace(/[.,;:!?，。；：！？]+$/, "").toLowerCase()
+    if (token.length >= 1) out.add(token)
+  }
+  return Array.from(out).sort()
+}
+
+function goldenAnchorSignature(text: string): string {
+  return goldenAnchors(text).join("|")
+}
+
+function sameGoldenAnchors(a: string, b: string): boolean {
+  return goldenAnchorSignature(a) === goldenAnchorSignature(b)
+}
+
+function mergedPreservesAnchors(members: DreamEntry[], mergedText: string): boolean {
+  const haystack = mergedText.toLowerCase()
+  for (const member of members) {
+    for (const anchor of goldenAnchors(member.text)) {
+      if (!haystack.includes(anchor)) return false
+    }
+  }
+  return true
+}
+
+/**
+ * D1 conservative duplicate clustering: same scope + projectID + category,
+ * vector cosine >= 0.90 AND lexical overlap >= 0.39 (or overlap >= 0.72 when
+ * vectors are absent), IDENTICAL golden anchors. Distinct/superset anchors and
+ * merely related topics are never clustered, so D1 never over-prunes.
+ */
+export function conservativeDuplicateClustersD1(
+  entries: DreamEntry[],
+  vectors: Map<string, number[]>,
+  maxClusters: number,
+): Array<{ ids: string[]; kind: "duplicate" | "overlap" }> {
+  const buckets = new Map<string, DreamEntry[]>()
+  for (const entry of entries) {
+    const scopeKey = entry.scope === "project" ? "project:" + (entry.projectID ?? "?") : "global"
+    const key = scopeKey + "|" + String(entry.category ?? "other")
+    const list = buckets.get(key) ?? []
+    list.push(entry)
+    buckets.set(key, list)
+  }
+  const clusters: Array<{ ids: string[]; kind: "duplicate" | "overlap" }> = []
+  const cap = Math.max(1, Math.min(maxClusters, 28))
+  for (const list of buckets.values()) {
+    const used = new Set<string>()
+    for (let i = 0; i < list.length; i++) {
+      if (clusters.length >= cap) return clusters
+      const seed = list[i]!
+      if (used.has(seed.id)) continue
+      const group = [seed.id]
+      for (let j = i + 1; j < list.length && group.length < 4; j++) {
+        const other = list[j]!
+        if (used.has(other.id)) continue
+        if (!sameGoldenAnchors(seed.text, other.text)) continue
+        const va = vectors.get(seed.id)
+        const vb = vectors.get(other.id)
+        const overlap = tokenOverlap(seed.text, other.text)
+        const similar =
+          va && vb
+            ? cosineSimilarity(va, vb) >= 0.9 && overlap >= 0.39
+            : overlap >= 0.72
+        if (!similar) continue
+        group.push(other.id)
+        used.add(other.id)
+      }
+      if (group.length >= 2) {
+        used.add(seed.id)
+        clusters.push({ ids: group, kind: "duplicate" })
+      }
+    }
+  }
+  return clusters.slice(0, cap)
 }
 
 async function embedEntries(entries: DreamEntry[], embed: EmbedFn | null | undefined): Promise<Map<string, number[]>> {
@@ -372,15 +467,27 @@ function parseDecisions(raw: string): GardenerDecision[] | null {
 /* ------------------------------------------------------------------ */
 
 const MERGE_SYSTEM =
-  "You consolidate overlapping long-term memories of a coding agent. Merge the entries below into ONE crisp canonical statement. " +
-  "Keep EVERY concrete detail (commands, ports, paths, error signatures, numbers, user rules); drop only repetition and narrative. " +
-  "Never invent a fact that is not in the inputs. If the entries are not truly redundant, answer {\"merge\":false}. " +
-  'Reply with JSON only: {"merge":true,"text":"<=400 chars"}.'
+  "You consolidate overlapping long-term memories of a coding agent into ONE crisp canonical statement. " +
+  "You MAY synthesize complementary entries about the same project/topic when EVERY distinct concrete fact can be kept; " +
+  "answer {\"merge\":false} only when the entries are about unrelated topics or combining them would drop a distinct fact. " +
+  "Keep EVERY concrete detail and golden anchor verbatim (commands, ports, paths, error signatures, numbers, user rules); drop only repetition and narrative. " +
+  "Never invent a fact that is not in the inputs. " +
+  'Reply with JSON only: {"merge":true,"text":"<=400 chars"} or {"merge":false}.'
+
+const MERGE_SYSTEM_D1 =
+  "You consolidate overlapping long-term memories of a coding agent ONLY when they are TRUE near-duplicates stating the same fact. " +
+  "ONLY merge entries that state the same rule/lesson/root cause; entries that state the same fact in different words MUST be merged. " +
+  "If ANY entry contains a distinct detail, different golden anchor (number, port, path, command, filename, identifier), different trigger/cause " +
+  "or merely a related topic, answer {\"merge\":false}. " +
+  "When merging, preserve EVERY concrete detail and golden anchor verbatim (commands, ports, paths, error signatures, numbers, user rules) " +
+  "and never invent a fact that is not in the inputs. " +
+  'Reply with JSON only: {"merge":true,"text":"<=400 chars"} or {"merge":false}.'
 
 async function mergeCluster(
   cluster: DreamEntry[],
   callLLM: RecallLLM,
   log?: DreamOptions["log"],
+  opts?: { strict?: boolean },
 ): Promise<string | null> {
   const prompt = cluster
     .map((entry, i) => `[${i + 1}] id=${entry.id} (${entry.category})\n` + String(entry.text ?? "").replace(/\s+/g, " ").slice(0, 600))
@@ -388,13 +495,19 @@ async function mergeCluster(
   try {
     const res = await callLLM({
       messages: [
-        { role: "system", content: MERGE_SYSTEM },
+        { role: "system", content: opts?.strict ? MERGE_SYSTEM_D1 : MERGE_SYSTEM },
         { role: "user", content: prompt },
       ],
       max_tokens: 700,
       temperature: 0,
       json: true,
-      cacheKey: "merge:" + cluster.map((e) => e.id).join(",").slice(0, 200),
+      cacheKey:
+        "merge:v2:" +
+        crypto
+          .createHash("sha256")
+          .update((opts?.strict ? MERGE_SYSTEM_D1 : MERGE_SYSTEM) + "\u0000" + prompt)
+          .digest("hex")
+          .slice(0, 24),
     })
     const text = String(res.content ?? "")
     const start = text.indexOf("{")
@@ -759,6 +872,43 @@ export function repairSummary(text: string, entries: Array<{ text?: string }>): 
   return joined + "\n"
 }
 
+function canPromoteProjectToGlobal(entry: DreamEntry, aliases?: PathAliases): boolean {
+  const text = String(entry.text ?? "")
+  // Never promote a project entry whose text carries project-specific paths,
+  // deictic project references or single-engagement markers.
+  const leak = detectScopeLeak({ scope: "global", text, category: entry.category }, { pathAliases: aliases })
+  if (leak.leak) return false
+  // An unmapped repo path (e.g. /home/ithea/attr-gamejam) is a project
+  // identity, never a global fact.
+  if (entry.projectID && isUnmappedRepoPath(entry.projectID, { pathAliases: aliases })) return false
+  // Must read like a genuine universal rule/constraint, not a project-local detail.
+  const universalCue =
+    /(用户|所有|一律|通用|全局|跨项目|必须|禁止|不得|不要|never|always|must|every\b|\ball\s|prefer|preference|cross-project|universal)/i
+  if (!universalCue.test(text)) return false
+  return true
+}
+
+/**
+ * D2-only deterministic scope isolation: the multi-session distillation is
+ * scoped to the projects represented by the input tracks. Project entries from
+ * other projects are dropped; a global entry describing one project is
+ * rescoped to that project when it is one of the distilled projects, otherwise
+ * dropped as out-of-scope noise (never promoted project -> global).
+ */
+const D2_PROJECT_SPECIFIC_RE =
+  /(?:第\s*[1-9]\s*关|关卡|方块模拟|solution\.blocks|new_rules_exploration|Tiled\s*导出|shipped\s*资产)/i
+
+function trackedProjectsMentioned(text: string, allowed: Set<string>): string[] {
+  const hits: string[] = []
+  for (const projectID of allowed) {
+    const base = projectID.split("/").filter(Boolean).pop() ?? ""
+    if (base.length < 3) continue
+    const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    if (new RegExp("(^|[^A-Za-z0-9_-])" + escaped + "($|[^A-Za-z0-9_-])", "i").test(text)) hits.push(projectID)
+  }
+  return hits
+}
+
 /* ------------------------------------------------------------------ */
 /* Pipeline                                                            */
 /* ------------------------------------------------------------------ */
@@ -769,6 +919,8 @@ type PipelineInput = {
   opts: DreamOptions
   /** Extra entries produced by the multi-session pass (already normalised). */
   synthesized?: DreamEntry[]
+  /** D2: canonical projectIDs represented by the distilled input tracks. */
+  allowedProjects?: string[]
 }
 
 async function runPipeline(input: PipelineInput): Promise<DreamResult> {
@@ -827,11 +979,6 @@ async function runPipeline(input: PipelineInput): Promise<DreamResult> {
   if (process.env.DREAM_DEBUG) console.error("[dream] phase1 audit", working.length, hard.size)
   const vectors = await embedEntries(working.filter((e) => String(e.status) === "ACTIVE"), embed)
   if (process.env.DREAM_DEBUG) console.error("[dream] embeddings", vectors.size)
-  const clusters = clusterEntries(
-    working.filter((e) => String(e.status) === "ACTIVE" && !hard.has(e.id)),
-    vectors,
-    clusterThreshold,
-  )
 
   // ---- Phase 2: LLM gardening (hard decisions applied deterministically) ----
   const archived = new Set<string>()
@@ -844,9 +991,47 @@ async function runPipeline(input: PipelineInput): Promise<DreamResult> {
   let batchFailures = 0
   let batches = 0
 
-  const rescopeQueue: DreamEntry[] = []
+  const deterministicDecided = new Set<string>()
+  const allowedProjects =
+    input.workload === "D2_multitrack" && input.allowedProjects && input.allowedProjects.length > 0
+      ? new Set(input.allowedProjects.map((dir) => canonicalizeDir(dir, { pathAliases: aliases })).filter(Boolean))
+      : null
   for (const entry of working) {
+    if (String(entry.status) !== "ACTIVE") continue
     let decision = hard.get(entry.id)
+    if (allowedProjects) {
+      if (entry.scope === "project") {
+        if (!entry.projectID || !allowedProjects.has(entry.projectID)) {
+          decision = { action: "ARCHIVE", reason: "project entry outside the distilled tracks" }
+        }
+      } else if (entry.scope === "global") {
+        if (decision?.action === "RESCOPE") {
+          const target = canonicalizeDir(decision.projectID, { pathAliases: aliases })
+          decision =
+            target && allowedProjects.has(target)
+              ? { action: "RESCOPE", reason: decision.reason, projectID: target }
+              : { action: "ARCHIVE", reason: "project-specific detail outside the distilled tracks" }
+        } else if (!decision) {
+          const leak = detectScopeLeak(entry, { pathAliases: aliases })
+          if (leak.leak) {
+            const target = leak.suggestedProjectID ? canonicalizeDir(leak.suggestedProjectID, { pathAliases: aliases }) : ""
+            decision =
+              target && allowedProjects.has(target)
+                ? { action: "RESCOPE", reason: leak.reason ?? "scope leak", projectID: target }
+                : { action: "ARCHIVE", reason: "project-specific detail stored as global" }
+          } else if (String(entry.category ?? "").toLowerCase() === "project") {
+            decision = { action: "ARCHIVE", reason: "project-specific entry stored as global" }
+          } else if (D2_PROJECT_SPECIFIC_RE.test(String(entry.text ?? ""))) {
+            decision = { action: "ARCHIVE", reason: "single-project acceptance detail stored as global" }
+          } else {
+            const mentioned = trackedProjectsMentioned(String(entry.text ?? ""), allowedProjects)
+            if (mentioned.length === 1) {
+              decision = { action: "RESCOPE", reason: "global entry names a tracked project", projectID: mentioned[0] }
+            }
+          }
+        }
+      }
+    }
     // Multi-session distillation is judged on noise: a "measurement log" note
     // (progress narration that slipped past the status category) is archived
     // only in D2, where the goal is a clean consolidated store.
@@ -855,6 +1040,7 @@ async function runPipeline(input: PipelineInput): Promise<DreamResult> {
       if (flag?.progress_narration) decision = { action: "ARCHIVE", reason: "progress narration" }
     }
     if (!decision) continue
+    deterministicDecided.add(entry.id)
     if (decision.action === "ARCHIVE") {
       archived.add(entry.id)
       archiveReasonById.set(entry.id, "dream-pollution")
@@ -862,24 +1048,18 @@ async function runPipeline(input: PipelineInput): Promise<DreamResult> {
       continue
     }
     if (decision.action === "RESCOPE") {
-      archived.add(entry.id)
-      archiveReasonById.set(entry.id, "dream-rescoped")
-      archivedPollution.push(entry.id)
-      const moved: DreamEntry = {
-        ...entry,
-        id: entry.id + "-rescoped",
-        scope: "project",
-        projectID: decision.projectID,
-        created: now,
-        lastSeen: now,
-      }
-      rescopeQueue.push(moved)
-      rescoped.push(moved.id)
+      // Rescope in place: the entry id (and its provenance) is preserved, so a
+      // scope fix never looks like a deletion / over-pruning.
+      entry.scope = "project"
+      entry.projectID = decision.projectID
+      rescoped.push(entry.id)
     }
   }
 
   if (callLLM) {
-    const gardenable = working.filter((e) => String(e.status) === "ACTIVE" && !hard.has(e.id))
+    const gardenable = working.filter(
+      (e) => String(e.status) === "ACTIVE" && !hard.has(e.id) && !deterministicDecided.has(e.id) && !archived.has(e.id),
+    )
     // Batches stay inside ONE scope (global vs project) so a single decision
     // can never move an entry across the global/project boundary by accident;
     // the project path is printed on every line, so mixing projects inside the
@@ -967,10 +1147,18 @@ async function runPipeline(input: PipelineInput): Promise<DreamResult> {
             if (scope === "project") {
               const projectID = canonicalizeDir(decision.projectID, { pathAliases: aliases })
               if (!projectID) continue
+              if (allowedProjects && !allowedProjects.has(projectID)) continue
               entry.scope = "project"
               entry.projectID = projectID
               rescoped.push(entry.id)
             } else {
+              if (entry.scope === "project" && !canPromoteProjectToGlobal(entry, aliases)) {
+                opts.log?.("rescope refused: project entry carries project-specific/unmapped path", {
+                  id: entry.id,
+                  projectID: entry.projectID,
+                })
+                continue
+              }
               entry.scope = "global"
               entry.projectID = undefined
               rescoped.push(entry.id)
@@ -985,13 +1173,16 @@ async function runPipeline(input: PipelineInput): Promise<DreamResult> {
   let clusterMerges = 0
   const alive = () => working.filter((e) => !archived.has(e.id) && String(e.status) === "ACTIVE")
   if (process.env.DREAM_DEBUG) console.error("[dream] phase2 done, archived", archived.size)
-  // D1 is a cleanup pass: its job is to archive pollution while keeping every
-  // anchor verbatim, so merging duplicates there would look like over-pruning.
-  // Cross-session distillation (D2) is where redundant clusters are merged.
+  // D1: conservative high-similarity duplicate merge (same scope+project+
+  // category, cosine>=0.90 + overlap>=0.39 or overlap>=0.72, IDENTICAL golden
+  // anchors) — the LLM may still refuse; distinct/superset anchors are never
+  // clustered. D2 keeps the broader same-project pair synthesis for
+  // cross-session distillation (never across different canonical projects).
+  const strictMerge = input.workload !== "D2_multitrack"
   const mergeClusters =
     input.workload === "D2_multitrack"
       ? mergeableClusters(alive(), vectors, clusterThreshold, opts.maxClusters ?? 28)
-      : []
+      : conservativeDuplicateClustersD1(alive(), vectors, opts.maxClusters ?? 28)
   if (process.env.DREAM_DEBUG) console.error("[dream] merge clusters", mergeClusters.length)
   if (callLLM) {
     for (const cluster of mergeClusters) {
@@ -999,22 +1190,58 @@ async function runPipeline(input: PipelineInput): Promise<DreamResult> {
         .map((id) => working.find((entry) => entry.id === id))
         .filter((entry): entry is DreamEntry => !!entry && !archived.has(entry.id))
       if (members.length < 2) continue
-      // Prefer the entry with the most content as the survivor.
-      members.sort((a, b) => String(b.text).length - String(a.text).length)
+      // Prefer an explicit entry as the survivor (preserves provenance), then
+      // the entry with the most content.
+      members.sort((a, b) => {
+        const ae = a.source === "explicit" ? 1 : 0
+        const be = b.source === "explicit" ? 1 : 0
+        if (ae !== be) return be - ae
+        return String(b.text).length - String(a.text).length
+      })
       const primary = members[0]!
+      // D2 merges pairs from the same canonical project bucket; D1 already
+      // requires identical golden anchors in the clustering step.
       // Semantic clusters already passed the cosine gate; token overlap is only
-      // a cheap pre-filter for the lexical duplicate pass.
+      // a cheap pre-filter for the lexical duplicate pass (D2).
       if (
+        !strictMerge &&
         cluster.kind === "duplicate" &&
         !members.some((entry) => tokenOverlap(primary.text, entry.text) >= 0.35)
       )
         continue
-      const mergedText = await mergeCluster(members, callLLM, opts.log)
+      const mergedText = await mergeCluster(members, callLLM, opts.log, strictMerge ? { strict: true } : undefined)
       llmCalls++
-      if (!mergedText) continue
-      primary.text = mergedText
+      let finalText = mergedText
+      if (strictMerge && (!finalText || !mergedPreservesAnchors(members, finalText))) {
+        // Deterministic fallback for verified D1 near-duplicates: keep the
+        // richest member text that preserves every member's anchors.
+        const fallback = members
+          .slice()
+          .sort((a, b) => String(b.text).length - String(a.text).length)
+          .find((entry) => mergedPreservesAnchors(members, entry.text))
+        if (fallback) {
+          finalText = fallback.text
+          opts.log?.("cluster merge fallback: kept richest member text", { ids: cluster.ids })
+        }
+      }
+      if (!finalText) continue
+      if (!mergedPreservesAnchors(members, finalText)) {
+        opts.log?.("cluster merge rejected: golden anchor would be lost", { ids: cluster.ids })
+        continue
+      }
+      const maxWeight = Math.max(...members.map((entry) => entry.weight ?? 1))
+      const anyExplicit = members.some((entry) => entry.source === "explicit")
+      const sessionIds = Array.from(new Set(members.map((entry) => entry.sourceSessionID).filter((x): x is string => Boolean(x))))
+      const messageIds = Array.from(new Set(members.flatMap((entry) => entry.sourceMessageIDs ?? []))).slice(0, 40)
+      const createdBy = members.find((entry) => entry.createdBy)?.createdBy
+      primary.text = finalText
       primary.lastSeen = now
-      merged.push(mergedText)
+      primary.weight = Math.max(primary.weight ?? 1, maxWeight)
+      if (anyExplicit) primary.source = "explicit"
+      if (!primary.sourceSessionID && sessionIds.length) primary.sourceSessionID = sessionIds[0]
+      if (messageIds.length) primary.sourceMessageIDs = messageIds
+      if (!primary.createdBy && createdBy) primary.createdBy = createdBy
+      merged.push(finalText)
       clusterMerges++
       for (const entry of members.slice(1)) {
         archived.add(entry.id)
@@ -1024,17 +1251,6 @@ async function runPipeline(input: PipelineInput): Promise<DreamResult> {
   }
 
   // ---- Phase 4: tier calibration + summary -------------------------------
-  const survivors = alive()
-  for (const entry of rescopeQueue) {
-    if (!entry.projectID) continue
-    const duplicate = survivors.some((other) => tokenOverlap(other.text, entry.text) >= 0.85 && other.scope === entry.scope && other.projectID === entry.projectID)
-    if (duplicate) {
-      archivedPollution.push(entry.id)
-      continue
-    }
-    working.push(entry)
-  }
-
   const finalEntries = (): DreamEntry[] => working.filter((e) => !archived.has(e.id) && String(e.status) === "ACTIVE")
   calibrateTiers(finalEntries(), opts.maxGlobalCore ?? 25)
 
@@ -1217,9 +1433,15 @@ export async function dreamStore(entries: Entry[], opts: DreamOptions = {}): Pro
  * canonical projectID, then the combined store is gardened and merged.
  */
 export async function dreamSessions(entries: Entry[], tracks: SessionTrack[], opts: DreamOptions = {}): Promise<DreamResult> {
+  const allowedProjects: string[] = []
+  for (const track of tracks) {
+    const directory = track.canonical_directory ?? track.directory ?? ""
+    const canonicalDir = canonicalizeDir(directory, { pathAliases: opts.pathAliases })
+    if (canonicalDir && !allowedProjects.includes(canonicalDir)) allowedProjects.push(canonicalDir)
+  }
   if (!opts.callLLM) {
     // No extractor: degrade to pure gardening of the seed slice.
-    return runPipeline({ workload: "D2_multitrack", seed: entries as DreamEntry[], opts })
+    return runPipeline({ workload: "D2_multitrack", seed: entries as DreamEntry[], opts, allowedProjects })
   }
   const synthesized: DreamEntry[] = []
   let llmCalls = 0
@@ -1275,7 +1497,13 @@ export async function dreamSessions(entries: Entry[], tracks: SessionTrack[], op
       working.push(synthesized[synthesized.length - 1]!)
     }
   }
-  const result = await runPipeline({ workload: "D2_multitrack", seed: entries as DreamEntry[], opts, synthesized })
+  const result = await runPipeline({
+    workload: "D2_multitrack",
+    seed: entries as DreamEntry[],
+    opts,
+    synthesized,
+    allowedProjects,
+  })
   result.llm_calls += llmCalls
   result.meta.entries_in = entries.length + synthesized.length
   return result

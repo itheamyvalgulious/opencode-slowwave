@@ -54,14 +54,22 @@ export const CONFIG = {
   // abstention surfaces nothing beyond the core slot.
   rerank: process.env.OPENCODE_MEMORY_RERANK === "1",
   rerankCandidates: Number(process.env.OPENCODE_MEMORY_RERANK_CANDIDATES ?? 30),
-  // Hard deadline for ONE recall-path LLM call. A stalled provider must never
-  // hold a chat turn: 5000ms leaves room for a real rerank while keeping the
-  // context hook under its outer guard (hookTimeoutMs, default 6500ms).
-  rerankTimeoutMs: Number(process.env.OPENCODE_MEMORY_RERANK_TIMEOUT_MS ?? 5000),
+  // Hard deadline for ONE recall-path LLM call. Generous by design: a real
+  // reasoning model rerank needs time, and the hook budget is derived from
+  // embedTimeoutMs + rerankTimeoutMs so nothing is silently starved.
+  rerankTimeoutMs: Number(process.env.OPENCODE_MEMORY_RERANK_TIMEOUT_MS ?? 20000),
   // In-memory recall-LLM response cache TTL (H4): repeated/similar turns reuse
   // the same rerank decision instead of paying for another call.
   rerankCacheMs: Number(process.env.OPENCODE_MEMORY_RERANK_CACHE_MS ?? 5 * 60 * 1000),
   coreSlot: Number(process.env.OPENCODE_MEMORY_CORE_SLOT ?? 3),
+  // Generous, explicit time budgets (v3.2). Stingy timeouts (1.5s embed / 5s
+  // rerank / 6.5s hook) caused needless silent abstains whenever a provider
+  // took a couple extra seconds. The hook budget auto-grows to
+  // embedTimeoutMs + rerankTimeoutMs + 2000 unless the user explicitly sets a
+  // lower value.
+  embedTimeoutMs: Number(process.env.OPENCODE_MEMORY_EMBED_TIMEOUT_MS ?? 10000),
+  hookTimeoutMs: Number(process.env.OPENCODE_MEMORY_HOOK_TIMEOUT_MS ?? 32000),
+  minConsolidationIntervalMs: Number(process.env.OPENCODE_MEMORY_MIN_CONSOLIDATION_INTERVAL_MS ?? 120000),
   // Surface exposure bookkeeping is persisted at most once per entry per
   // interval to avoid IO on every prompt. Exposure never refreshes recency.
   surfaceRefreshMs: Number(process.env.OPENCODE_MEMORY_SURFACE_REFRESH_MS ?? 15 * 60 * 1000),
@@ -114,12 +122,17 @@ export type PluginOptions = {
   pathAliases?: Record<string, string> | string
   maxChars?: number
   minSubstantiveChars?: number
+  /** v3.2: generous live query-embedding deadline (default 10000 ms). */
+  embedTimeoutMs?: number
   rerankTimeoutMs?: number
   hookTimeoutMs?: number
+  /** Backward-compatible alias for embedTimeoutMs. */
   embeddingTimeoutMs?: number
   syncEmbedBudget?: number
   syncEmbedAll?: boolean
   recallSubagents?: boolean
+  /** v3.2: enable debug-level plugin logs. */
+  debug?: boolean
 }
 
 function asBool(value: unknown): boolean | undefined {
@@ -154,6 +167,7 @@ export function parsePluginOptions(raw: unknown): PluginOptions {
   for (const key of [
     "maxChars",
     "minSubstantiveChars",
+    "embedTimeoutMs",
     "rerankTimeoutMs",
     "hookTimeoutMs",
     "embeddingTimeoutMs",
@@ -162,7 +176,7 @@ export function parsePluginOptions(raw: unknown): PluginOptions {
     const value = source[key]
     if (typeof value === "number" && Number.isFinite(value)) out[key] = value
   }
-  for (const key of ["syncEmbedAll", "recallSubagents"] as const) {
+  for (const key of ["syncEmbedAll", "recallSubagents", "debug"] as const) {
     const value = asBool(source[key])
     if (value !== undefined) out[key] = value
   }
@@ -272,7 +286,7 @@ export type RuntimeConfig = {
   pathAliases: Record<string, string>
   /** Outer deadline for the whole context/ACP recall injection. */
   hookTimeoutMs: number
-  /** Deadline for the live query embedding. */
+  /** Deadline for the live query embedding (default 10000 ms). */
   embedTimeoutMs: number
   /** Uncached store entries embedded synchronously during a live hook. */
   syncEmbedBudget: number
@@ -280,6 +294,8 @@ export type RuntimeConfig = {
   syncEmbedAll: boolean
   /** Recall for native subagent child sessions (off by default). */
   recallSubagents: boolean
+  /** Minimum interval between auto-consolidation attempts per session (120000 ms). */
+  minConsolidationIntervalMs: number
 }
 
 function num(value: unknown, fallback: number): number {
@@ -327,6 +343,8 @@ export interface EmbeddingProfile {
   type: EmbeddingTransport
   url: string
   model: string
+  /** Expected vector width (e.g. 3072 for gemini-embedding-2, 1024 for qwen3). */
+  dim?: number
   auth?: "opencode-oauth" | "none" | "bearer"
   apiKey?: string
   apiKeyEnv?: string
@@ -347,12 +365,14 @@ export const BUILTIN_EMBEDDING_PROFILES: Record<string, EmbeddingProfile> = {
     type: "openai",
     url: "https://opencode.ai/inference/go/openai/v1/embeddings",
     model: "gemini-embedding-2",
+    dim: 3072,
     auth: "opencode-oauth",
   },
   "local-ollama": {
     type: "ollama",
     url: DEFAULT_EMBEDDING_URL,
     model: DEFAULT_EMBEDDING_MODEL,
+    dim: 1024,
     keepAlive: "2m",
   },
 }
@@ -384,6 +404,11 @@ export function sanitizeEmbeddingProfile(raw: unknown, base?: EmbeddingProfile):
   if (!url || !model) return undefined
   const type = asEmbeddingTransport(src.type) ?? base?.type ?? inferEmbeddingTransport(url)
   const profile: EmbeddingProfile = { type, url, model }
+  const dim =
+    typeof src.dim === "number" && Number.isFinite(src.dim) && src.dim >= 0
+      ? Math.trunc(src.dim)
+      : base?.dim
+  if (dim !== undefined) profile.dim = dim
   const auth = str(src.auth)
   if (auth === "opencode-oauth" || auth === "none" || auth === "bearer") profile.auth = auth
   else if (!auth && base?.auth) profile.auth = base.auth
@@ -500,10 +525,40 @@ export function resolveRuntimeConfig(
     embeddingProvider,
   )
 
+  const embedTimeoutMs = Math.max(
+    0,
+    num(
+      options.embedTimeoutMs,
+      num(
+        options.embeddingTimeoutMs,
+        envNum(
+          env,
+          "OPENCODE_MEMORY_EMBED_TIMEOUT_MS",
+          envNum(env, "OPENCODE_MEMORY_EMBEDDING_TIMEOUT_MS", CONFIG.embedTimeoutMs ?? 10000),
+        ),
+      ),
+    ),
+  )
+  const rerankTimeoutMs = Math.max(
+    0,
+    num(options.rerankTimeoutMs, envNum(env, "OPENCODE_MEMORY_RERANK_TIMEOUT_MS", CONFIG.rerankTimeoutMs)),
+  )
+  const hookExplicit =
+    options.hookTimeoutMs !== undefined ||
+    (env.OPENCODE_MEMORY_HOOK_TIMEOUT_MS !== undefined && env.OPENCODE_MEMORY_HOOK_TIMEOUT_MS !== "")
+  const hookRequested = hookExplicit
+    ? num(options.hookTimeoutMs, envNum(env, "OPENCODE_MEMORY_HOOK_TIMEOUT_MS", CONFIG.hookTimeoutMs ?? 32000))
+    : (CONFIG.hookTimeoutMs ?? 32000)
+  // The hook must cover embed + rerank + overhead. An explicit user value is
+  // respected as-is (only floored at 1s); otherwise it grows automatically.
+  const hookTimeoutMs = hookExplicit
+    ? Math.max(1000, hookRequested)
+    : Math.max(1000, hookRequested, embedTimeoutMs + rerankTimeoutMs + 2000)
+
   return {
     off: CONFIG.off,
     auto: options.auto ?? boolEnv(env, "OPENCODE_MEMORY_AUTO", CONFIG.auto),
-    debug: CONFIG.debug,
+    debug: options.debug ?? boolEnv(env, "OPENCODE_MEMORY_DEBUG", CONFIG.debug),
     delayMs: envNum(env, "OPENCODE_MEMORY_DELAY_MS", CONFIG.delayMs),
     maxEntries: envNum(env, "OPENCODE_MEMORY_MAX_ENTRIES", CONFIG.maxEntries),
     maxFacts: envNum(env, "OPENCODE_MEMORY_MAX_FACTS", CONFIG.maxFacts),
@@ -528,7 +583,7 @@ export function resolveRuntimeConfig(
     // is unset (it did, so the two fields disagreed on the same install).
     rerank: options.rerank ?? boolEnv(env, "OPENCODE_MEMORY_RERANK", CONFIG.rerank),
     rerankCandidates: envNum(env, "OPENCODE_MEMORY_RERANK_CANDIDATES", CONFIG.rerankCandidates),
-    rerankTimeoutMs: Math.max(0, num(options.rerankTimeoutMs, envNum(env, "OPENCODE_MEMORY_RERANK_TIMEOUT_MS", CONFIG.rerankTimeoutMs))),
+    rerankTimeoutMs,
     rerankCacheMs: Math.max(0, envNum(env, "OPENCODE_MEMORY_RERANK_CACHE_MS", CONFIG.rerankCacheMs)),
     coreSlot: envNum(env, "OPENCODE_MEMORY_CORE_SLOT", CONFIG.coreSlot),
     surfaceRefreshMs: envNum(env, "OPENCODE_MEMORY_SURFACE_REFRESH_MS", CONFIG.surfaceRefreshMs),
@@ -542,13 +597,17 @@ export function resolveRuntimeConfig(
     embeddingProfiles: embedding.profiles,
     embeddingFallback,
     pathAliases: resolvePathAliases(options, env),
-    hookTimeoutMs: Math.max(1000, num(options.hookTimeoutMs, envNum(env, "OPENCODE_MEMORY_HOOK_TIMEOUT_MS", 6500))),
-    embedTimeoutMs: Math.max(0, num(options.embeddingTimeoutMs, envNum(env, "OPENCODE_MEMORY_EMBED_TIMEOUT_MS", 1500))),
+    hookTimeoutMs,
+    embedTimeoutMs,
     syncEmbedBudget: Math.max(
       0,
       num(options.syncEmbedBudget, envNum(env, "OPENCODE_MEMORY_SYNC_EMBED_BUDGET", 4)),
     ),
     syncEmbedAll: options.syncEmbedAll ?? boolEnv(env, "OPENCODE_MEMORY_SYNC_EMBED_ALL", false),
     recallSubagents: options.recallSubagents ?? boolEnv(env, "OPENCODE_MEMORY_RECALL_SUBAGENTS", false),
+    minConsolidationIntervalMs: Math.max(
+      0,
+      envNum(env, "OPENCODE_MEMORY_MIN_CONSOLIDATION_INTERVAL_MS", CONFIG.minConsolidationIntervalMs ?? 120000),
+    ),
   }
 }

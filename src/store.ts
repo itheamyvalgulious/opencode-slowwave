@@ -20,6 +20,11 @@ function sleep(ms: number) {
 // section after the /dream refactor (snapshot + merge are both <10ms).
 export const LOCK_STALE_MS = 30_000
 
+// v3.2: wait up to ~10s for a concurrent holder instead of timing out after
+// ~2.7s. Recall/dream/tool writes only hold the lock for milliseconds, so a
+// long budget eliminates spurious lock timeouts under bursts of activity.
+export const LOCK_WAIT_BUDGET_MS = 10_000
+
 type LockInfo = { pid?: number; ts?: number; token?: string }
 
 function pidAlive(pid: number): boolean {
@@ -67,8 +72,9 @@ async function lockIsStale(): Promise<boolean> {
 export async function withLock<T>(fn: () => Promise<T>): Promise<T> {
   await mkdir(DATA_DIR, { recursive: true }).catch(() => {})
   const token = process.pid + ":" + now().toString(36) + ":" + Math.random().toString(36).slice(2, 8)
+  const started = now()
   let fd: Awaited<ReturnType<typeof open>> | undefined
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; ; i++) {
     try {
       fd = await open(LOCK_FILE, "wx")
       // Record holder identity immediately so a crashed holder is detectable
@@ -85,7 +91,8 @@ export async function withLock<T>(fn: () => Promise<T>): Promise<T> {
         await unlink(LOCK_FILE).catch(() => {})
         continue
       }
-      await sleep(i < 12 ? 25 : 50)
+      if (now() - started >= LOCK_WAIT_BUDGET_MS) break
+      await sleep(Math.min(100, i < 12 ? 25 : 50))
     }
   }
   if (!fd) throw new Error("memory store lock timeout")
@@ -217,16 +224,58 @@ export async function getState(): Promise<State> {
 // and saveState() each take the lock themselves, so this cannot be composed
 // from them without nesting (which would deadlock); the read-merge-write
 // therefore happens inline.
-export async function mergeInjectedSessions(injectedSessions: Record<string, number>): Promise<void> {
-  await withLock(async () => {
+export const MAX_INJECTED_SESSIONS = 1000
+
+function trimInjectedMap(injected: Record<string, number>, max: number): Record<string, number> {
+  const limit = Math.max(1, Math.trunc(max))
+  const entries = Object.entries(injected)
+  if (entries.length <= limit) return injected
+  entries.sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))
+  return Object.fromEntries(entries.slice(0, limit))
+}
+
+/**
+ * Locked read-merge-write for state.json. EVERY state mutation (sessions,
+ * inProgress, injectedSessions) must go through this so one writer can never
+ * clobber a concurrent writer's fields.
+ */
+export async function updateState<T>(mutator: (state: State) => T | Promise<T>): Promise<T> {
+  return withLock(async () => {
     const state = await readJson<State>(STATE_FILE, { sessions: {}, inProgress: {} })
     state.sessions = state.sessions ?? {}
     state.inProgress = state.inProgress ?? {}
-    state.injectedSessions = { ...(state.injectedSessions ?? {}), ...injectedSessions }
+    state.injectedSessions = state.injectedSessions ?? {}
+    const result = await mutator(state)
     await writeJson(STATE_FILE, state)
+    return result
+  })
+}
+
+// Persist ONLY the ACP first-turn injection markers, merged into the freshest
+// state under a single lock.
+//
+// The injector must read state, await (session.get, store read, block render)
+// and then persist. Writing its whole snapshot back would erase a "sessions"
+// or "inProgress" marker that a consolidation wrote in that window. getState()
+// and saveState() each take the lock themselves, so this cannot be composed
+// from them without nesting (which would deadlock); the read-merge-write
+// therefore happens inline via updateState() and enforces the persisted cap.
+export async function mergeInjectedSessions(
+  injectedSessions: Record<string, number>,
+  maxInjected: number = MAX_INJECTED_SESSIONS,
+): Promise<void> {
+  await updateState((state) => {
+    state.injectedSessions = trimInjectedMap(
+      { ...(state.injectedSessions ?? {}), ...injectedSessions },
+      maxInjected,
+    )
   })
 }
 
 export async function saveState(state: State) {
-  await withLock(() => writeJson(STATE_FILE, state))
+  await updateState((current) => {
+    current.sessions = state.sessions ?? current.sessions
+    current.inProgress = state.inProgress ?? current.inProgress
+    current.injectedSessions = state.injectedSessions ?? current.injectedSessions
+  })
 }

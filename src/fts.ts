@@ -116,16 +116,17 @@ export interface LexicalIndex {
   size(): number
 }
 
-function normalizeScores(raw: Map<string, number>): Map<string, number> {
-  const out = new Map<string, number>()
-  let max = 0
-  for (const value of raw.values()) if (value > max) max = value
-  if (max <= 0) return out
-  for (const [id, value] of raw) {
-    if (value <= 0) continue
-    out.set(id, Math.round((value / max) * 1e6) / 1e6)
-  }
-  return out
+/**
+ * Saturating calibration shared by both lexical engines. Raw BM25 magnitudes
+ * vary wildly with corpus size and query length; max-normalisation would make
+ * ANY top hit (even one matching a single generic CJK bigram) score 1.0 and
+ * dominate hybrid fusion. raw/(raw+6) keeps a single weak hit small and lets
+ * multi-term rare matches approach 1 asymptotically.
+ */
+export const BM25_SATURATION = 6
+function calibrateBm25(raw: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) return 0
+  return Math.round((raw / (raw + BM25_SATURATION)) * 1e6) / 1e6
 }
 
 /* ------------------------------------------------------------------ */
@@ -199,8 +200,8 @@ export class Bm25Index implements LexicalIndex {
     // normalisation would make ANY top hit score 1.0 and dominate fusion.
     const out = new Map<string, number>()
     for (const [id, value] of raw) {
-      if (value <= 0) continue
-      out.set(id, Math.round((value / (value + 6)) * 1e6) / 1e6)
+      const calibrated = calibrateBm25(value)
+      if (calibrated > 0) out.set(id, calibrated)
     }
     return out
   }
@@ -279,15 +280,19 @@ export class SqliteFtsIndex implements LexicalIndex {
         .query("SELECT doc_id AS id, bm25(mem_fts) AS score FROM mem_fts WHERE mem_fts MATCH ? ORDER BY score LIMIT 200")
         .all(match) as Array<{ id: string; score: number }>
       for (const row of rows) {
-        const positive = -Number(row.score)
-        if (!Number.isFinite(positive) || positive <= 0) continue
-        out.set(String(row.id), positive)
+        // bun:sqlite FTS5 bm25() returns NEGATIVE values (lower is better).
+        // Use the same raw/(raw+6) saturating calibration as Bm25Index: a
+        // single generic CJK bigram hit must never score 1.0.
+        const raw = Math.max(0, -Number(row.score))
+        if (!Number.isFinite(raw) || raw <= 0) continue
+        const calibrated = calibrateBm25(raw)
+        if (calibrated > 0) out.set(String(row.id), calibrated)
       }
     } catch {
       // A malformed MATCH must never abort retrieval: report "no lexical hit".
       return new Map()
     }
-    return normalizeScores(out)
+    return out
   }
 
   topK(query: string, k: number): Array<{ id: string; score: number }> {

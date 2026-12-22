@@ -115,8 +115,9 @@ describe("applyConsolidation — source hierarchy", () => {
     expect(store.entries).toHaveLength(before)
   })
 
-  test("adds genuinely new dreamed facts and writes the summary", () => {
+  test("adds genuinely new dreamed facts and NEVER overwrites store.summary", () => {
     const store = emptyStore()
+    store.summary = "existing distilled summary owned by memory_dream"
     store.entries = [entry({ text: "The user's favorite color is green." })]
     applyConsolidation(
       store,
@@ -128,7 +129,8 @@ describe("applyConsolidation — source hierarchy", () => {
     )
     expect(store.entries).toHaveLength(2)
     expect(store.entries[1].source).toBe("dreamed")
-    expect(store.summary).toContain("TypeScript")
+    // v3.2: only memory_dream owns SUMMARY.md; auto-consolidation cannot clobber it.
+    expect(store.summary).toBe("existing distilled summary owned by memory_dream")
   })
 
   test("honours scope 'project' and attaches projectID", () => {

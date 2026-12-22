@@ -260,8 +260,9 @@ with a single field, `embeddingProvider`:
 - **`embeddingFallback`** (optional) is used automatically when the active
   provider times out, errors, or returns no vectors - e.g. `"opencode-go"` ->
   `"local-ollama"`, or `"off"` to fall back to lexical-only. The live recall
-  query keeps its 1500-2500 ms budget: the primary gets ~60% of it and the
-  fallback the remainder.
+  query has a generous 10 s default budget: the primary gets 75% (7.5 s) and
+  the fallback keeps the remaining time with a 2500 ms floor; one HTTP request
+  is bounded at 12 s and live recall retries once (`retries: 1`).
 - **Profiles are overridable** with `embeddingProfiles`, merged as a map on top
   of the built-ins (partial objects are merged, so only the fields you change
   are needed):
@@ -281,9 +282,10 @@ with a single field, `embeddingProvider`:
         }
       }
 
-  Profile fields: `type` (`"openai"` | `"ollama"`), `url`, `model`, `auth`
-  (`"opencode-oauth"` | `"bearer"` | `"none"`), `apiKey`, `apiKeyEnv`,
-  `dbPath`, `keepAlive`, `numGpu`, `headers`.
+  Profile fields: `type` (`"openai"` | `"ollama"`), `url`, `model`, `dim`
+  (expected vector width; auto-populated from the first returned vector when
+  `0`), `auth` (`"opencode-oauth"` | `"bearer"` | `"none"`), `apiKey`,
+  `apiKeyEnv`, `dbPath`, `keepAlive`, `numGpu`, `headers`.
 - **Switching is dimension-safe.** Cache entries are keyed
   `<profile>:<model>:<sha256(text)>` and each profile owns its own cache file
   (`embeddings.<profile>.json`), so 3072-d `gemini-embedding-2` vectors and
@@ -307,7 +309,7 @@ with a single field, `embeddingProvider`:
 | `OPENCODE_DB_PATH` | `~/.local/share/opencode/opencode.db` | OpenCode SQLite store used for the `opencode-go` OAuth token. |
 
 `memory_inspect` (`show: "stats"`) and the plugin load log always report the
-live backend, e.g. `Embeddings: opencode-go (openai, gemini-embedding-2) |
+live backend, e.g. `Embeddings: opencode-go (openai, gemini-embedding-2, 3072-d) |
 fallback local-ollama` - so you can verify which embedder is active without
 reading any credential.
 

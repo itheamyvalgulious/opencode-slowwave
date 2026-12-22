@@ -111,21 +111,31 @@ if (scenario === "lock") {
     await cleanup?.()
   }
 } else if (scenario === "options") {
+  // v3.2: deterministic selection requires a genuinely strong calibrated
+  // lexical signal (hits >= 2 && lexical >= 0.55). FTS5 IDF is ~0 on a 2-doc
+  // corpus, so include realistic filler memories to exercise the strict path.
+  const fillers = Array.from({ length: 60 }, (_, i) => ({
+    id: "f" + i,
+    text: `Unrelated note ${i} about office plants and weekend hiking trails.`,
+    category: "other",
+    scope: "global" as const,
+  }))
   H.seedStore(DIR, [
     {
       id: "p1",
-      text: "The plugin build command is bun run build:release.",
+      text: "The plugin repository releases build command: bun run build:release.",
       category: "project",
       scope: "project",
       projectID: CANON,
     },
     {
       id: "p2",
-      text: "The plugin test command is bun test with a temporary memory directory.",
+      text: "bun test temporary memory directory",
       category: "project",
       scope: "project",
       projectID: CANON,
     },
+    ...fillers,
   ])
   const host = H.makeHost({
     directory: RAW,
@@ -186,7 +196,14 @@ if (scenario === "lock") {
   ])
   const host = H.makeHost({
     directory: RAW,
-    options: { rerank: true, embeddingUrl: "http://127.0.0.1:1" },
+    options: {
+      rerank: true,
+      embeddingUrl: "http://127.0.0.1:1",
+      // Explicit short deadline keeps the test fast; defaults are generous (20s/32s).
+      rerankTimeoutMs: 1200,
+      embedTimeoutMs: 1000,
+      hookTimeoutMs: 1800,
+    },
     generate: async () => {
       await new Promise((resolve) => setTimeout(resolve, 12_000))
       return '{"selected":[1]}'

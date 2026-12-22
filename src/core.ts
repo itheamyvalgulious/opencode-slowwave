@@ -2,7 +2,9 @@
 // it can be unit-tested directly. The plugin entrypoint (index.ts) imports
 // from here; nothing of this module is re-exported from the entrypoint.
 
-import { canonicalizeDir, type PathAliases } from "./scope.ts"
+import { cosineSimilarity } from "./embed.ts"
+import { tokenize } from "./fts.ts"
+import { canonicalizeDir, detectScopeLeak, type PathAliases } from "./scope.ts"
 
 export type Entry = {
   id: string
@@ -352,7 +354,11 @@ export function archivedEntries(store: Store, directory: string | undefined, pat
 // anything outside its own project either. ARCHIVED entries are excluded:
 // DREAM must never resurrect, rewrite or delete a soft-deleted lesson.
 export function consolidationEntries(store: Store, directory: string | undefined, pathAliases?: PathAliases): Entry[] {
-  return readableEntries(store, directory, { pathAliases })
+  // Only ACTIVE entries participate in consolidation: SUPERSEDED / CONFLICTED
+  // tombstones must never be matched, refreshed or mutated as active facts.
+  return readableEntries(store, directory, { pathAliases }).filter(
+    (e) => String(e.status ?? "ACTIVE").toUpperCase() === "ACTIVE",
+  )
 }
 
 // In-place rewrite target for memory_write: restricted to the SAME scope (and
@@ -796,6 +802,76 @@ export type LogLevel = "debug" | "info" | "warn" | "error"
 export type ConsolidationSource = {
   sessionID?: string
   messageIDs?: string[]
+  pathAliases?: PathAliases
+  /**
+   * Optional embedding vectors for dedup: keyed by entry id, existing entry
+   * text, or candidate text. Cosine >= 0.85 is treated as a duplicate.
+   */
+  vectors?: ConsolidationVectorSource
+}
+
+export type ConsolidationVectorSource = Map<string, number[]> | Record<string, number[]>
+
+export type ConsolidationOptions = {
+  pathAliases?: PathAliases
+  vectors?: ConsolidationVectorSource
+}
+
+function lookupVector(
+  vectors: ConsolidationVectorSource | undefined,
+  key: string | undefined,
+): number[] | undefined {
+  if (!vectors || !key) return undefined
+  if (vectors instanceof Map) return vectors.get(key)
+  return (vectors as Record<string, number[]>)[key]
+}
+
+/** Normalised CJK-bigram + Latin-token overlap (0..1, containment-friendly). */
+export function normalizedDedupOverlap(a: string, b: string): number {
+  const ta = new Set(tokenize(String(a ?? "")))
+  const tb = new Set(tokenize(String(b ?? "")))
+  if (ta.size === 0 || tb.size === 0) return 0
+  let inter = 0
+  for (const token of ta) if (tb.has(token)) inter++
+  return inter / Math.min(ta.size, tb.size)
+}
+
+function hasDeicticProjectPhrase(text: string): boolean {
+  return /(?:该项目|本项目|当前项目|此项目|这个项目|本仓库|当前仓库|这个仓库|此仓库|\bthis\s+(?:project|repo|repository|codebase)\b|\bthe\s+(?:project|repo|repository|codebase)\b)/i.test(
+    text,
+  )
+}
+
+function hasProjectSpecificPath(text: string): boolean {
+  return /(?:\/dat\/projects\b|\/home\/[^/\s"\'`]+\/(?:projects|Apps|[A-Za-z0-9._-]+)|~\/(?:projects|Apps)\b|[A-Za-z]:\\[^\s]+)/i.test(
+    text,
+  )
+}
+
+/**
+ * v3.2 scope policy for auto-extracted facts: when the session has a project
+ * identity, default to PROJECT. A global scope is only allowed when the fact
+ * is clean of every project-specific signal AND represents a cross-project
+ * rule/environment fact.
+ */
+export function resolveConsolidationScope(input: {
+  requested: Entry["scope"]
+  text: string
+  category: string
+  projectID: string | undefined
+  pathAliases?: PathAliases
+}): Entry["scope"] {
+  const { requested, text, category, projectID, pathAliases } = input
+  if (!projectID) return requested
+  if (requested === "project") return "project"
+  const leak = detectScopeLeak({ scope: "global", text, category }, { pathAliases })
+  if (leak.leak) return "project"
+  if (hasDeicticProjectPhrase(text)) return "project"
+  if (hasProjectSpecificPath(text)) return "project"
+  if (category === "project" || category === "status") return "project"
+  // Categories are a weak prior only: a clean fact in any other category can
+  // still be a genuine cross-project rule/environment fact.
+  return "global"
 }
 
 export function applyConsolidation(
@@ -811,21 +887,77 @@ export function applyConsolidation(
   t = Date.now(),
   log?: (level: LogLevel, message: string, extra?: Record<string, unknown>) => void,
   source?: ConsolidationSource,
+  options?: ConsolidationOptions,
 ) {
-  // Trust boundary: the consolidation model only ever saw entries visible in
-  // ITS project context (global + own project, never local-only — see
-  // consolidationEntries()). Every lookup below is therefore restricted to
-  // that same set, so output referring to other projects' or local-only ids
-  // (hallucinated or hostile) cannot suppress, merge with, replace,
-  // supersede or flag them. Soft-archived entries are outside this set too:
-  // DREAM never resurrects, rewrites or deletes them.
-  const visible = () => consolidationEntries(store, projectID)
+  // Accept either ConsolidationOptions ({pathAliases, vectors}) or a raw
+  // PathAliases map as the trailing argument for ergonomic call sites.
+  const rawTrailing = options as unknown as Record<string, unknown> | undefined
+  const looksLikeRawAliases =
+    !!rawTrailing &&
+    typeof rawTrailing === "object" &&
+    !("pathAliases" in rawTrailing) &&
+    !("vectors" in rawTrailing)
+  const aliases =
+    (looksLikeRawAliases ? (rawTrailing as PathAliases) : options?.pathAliases) ?? source?.pathAliases
+  const vectors = options?.vectors ?? source?.vectors
+  const canonicalProjectID = projectID
+    ? canonicalizeDir(projectID, { pathAliases: aliases }) || projectID
+    : undefined
+
+  // Trust boundary: the consolidation model only ever saw ACTIVE entries
+  // visible in ITS project context (global + own project, never local-only —
+  // see consolidationEntries()). Every lookup below is therefore restricted
+  // to that same set, so output referring to other projects' / local-only /
+  // tombstoned ids cannot suppress, merge with, replace, supersede or flag them.
+  const visible = () => consolidationEntries(store, projectID, aliases)
+
+  const sameScopeForDedup = (existing: Entry, scope: Entry["scope"]): boolean => {
+    if (existing.scope !== scope) return false
+    if (scope !== "project") return true
+    const a = canonicalizeDir(existing.projectID, { pathAliases: aliases })
+    const b = canonicalizeDir(projectID, { pathAliases: aliases })
+    return !!a && !!b && a === b
+  }
+
+  const findDedupTarget = (text: string, scope: Entry["scope"]): Entry | undefined => {
+    const candidates: Array<{ entry: Entry; score: number }> = []
+    const candidateVec = lookupVector(vectors, text)
+    for (const e of visible()) {
+      if (!sameScopeForDedup(e, scope)) continue
+      const na = norm(e.text)
+      const nb = norm(text)
+      const substring =
+        !!na && !!nb && (na === nb || (na.length > 3 && nb.includes(na)) || (nb.length > 3 && na.includes(nb)))
+      const legacySim = similarity(e.text, text)
+      const normalizedOverlap = normalizedDedupOverlap(e.text, text)
+      const existingVec = lookupVector(vectors, e.id) ?? lookupVector(vectors, e.text)
+      const cosine = candidateVec && existingVec ? cosineSimilarity(candidateVec, existingVec) : 0
+      const matched = substring || legacySim >= 0.5 || normalizedOverlap >= 0.55 || cosine >= 0.85
+      if (!matched) continue
+      const score = Math.max(legacySim, normalizedOverlap, cosine) + (substring ? 1 : 0)
+      candidates.push({ entry: e, score })
+    }
+    if (candidates.length === 0) return undefined
+    // Source hierarchy: if ANY match is explicit, skip adding (explicit wins).
+    const explicit = candidates.find((c) => c.entry.source === "explicit")
+    if (explicit) return explicit.entry
+    candidates.sort((a, b) => b.score - a.score)
+    return candidates[0]!.entry
+  }
+
   for (const item of parsed.new ?? []) {
     if (!item || typeof item.text !== "string" || !item.text.trim()) continue
     const text = item.text.trim()
-    const scope: Entry["scope"] = item.scope === "project" ? "project" : "global"
     const category = normalizeCategory(item.category)
-    const existing = findSimilar(visible(), text, 0.5)
+    const requestedScope: Entry["scope"] = item.scope === "project" ? "project" : "global"
+    const scope = resolveConsolidationScope({
+      requested: requestedScope,
+      text,
+      category,
+      projectID: canonicalProjectID,
+      pathAliases: aliases,
+    })
+    const existing = findDedupTarget(text, scope)
     const confidence =
       typeof item.confidence === "number" && item.confidence >= 0 && item.confidence <= 1 ? item.confidence : undefined
     if (existing) {
@@ -842,13 +974,17 @@ export function applyConsolidation(
       existing.sourceSessionID = source?.sessionID ?? existing.sourceSessionID
       existing.extractedAt = t
       if (confidence !== undefined) existing.confidence = confidence
-      if (scope === "project" && !existing.projectID) existing.projectID = projectID
+      if (scope === "project" && !existing.projectID) existing.projectID = canonicalProjectID
     } else {
       // Topic-level guard: same category + shared content word → treat as
       // duplicate of an explicit fact even across languages. Restricted to
       // the consolidation-visible set (own project + global).
       const clash = visible().find(
-        (e) => e.source === "explicit" && e.category === category && topicClash(e.text, text),
+        (e) =>
+          e.source === "explicit" &&
+          e.category === category &&
+          sameScopeForDedup(e, scope) &&
+          topicClash(e.text, text),
       )
       if (clash) {
         log?.("debug", "dedup skipped (topic clash with explicit)", { text, existingId: clash.id })
@@ -858,7 +994,7 @@ export function applyConsolidation(
         text,
         category,
         scope,
-        projectID: scope === "project" ? projectID : undefined,
+        projectID: scope === "project" ? canonicalProjectID : undefined,
         weight: 1,
         lastSeen: t,
         source: "dreamed",
@@ -923,9 +1059,8 @@ export function applyConsolidation(
     target.conflictEvidence = evidence || "contradicted in a later conversation"
     target.conflictAt = t
   }
-  if (typeof parsed.summary === "string" && parsed.summary.trim()) {
-    store.summary = parsed.summary.trim().slice(0, 3000)
-  }
+  // v3.2: auto-consolidation NEVER overwrites store.summary / SUMMARY.md.
+  // Only the explicit memory_dream pass owns the distilled summary.
   store.updatedAt = t
 }
 

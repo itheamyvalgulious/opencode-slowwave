@@ -715,7 +715,7 @@ describe("plugin wiring", () => {
       expect(logged).toContain("gemini-embedding-2")
       expect(logged).toContain("fallback")
       expect(logged).not.toContain("Bearer")
-      expect(stats).toContain("Embeddings: opencode-go (openai, gemini-embedding-2)")
+      expect(stats).toContain("Embeddings: opencode-go (openai, gemini-embedding-2, 3072-d)")
       expect(stats).toContain("fallback local-ollama")
     } finally {
       await cleanup?.()

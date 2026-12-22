@@ -122,6 +122,13 @@ export type FirstTurnInjectorDeps = {
   /** Persisted id cap: oldest entries are trimmed beyond it. */
   maxInjected?: number
   log?: (level: "debug" | "info" | "warn" | "error", message: string, extra?: Record<string, unknown>) => void
+  /**
+   * v3.2: history-based first-turn check. After a hot reload an existing
+   * multi-turn conversation has no in-memory/persisted marker, so this callback
+   * (wired to the session message history in src/index.ts) detects count > 1
+   * and skips injection immediately.
+   */
+  isFirstTurn?: (sessionID: string) => Promise<boolean>
 }
 
 const trimInjected = (injected: InjectedSessions, max: number): InjectedSessions => {
@@ -131,15 +138,47 @@ const trimInjected = (injected: InjectedSessions, max: number): InjectedSessions
   return Object.fromEntries(entries.slice(0, max))
 }
 
+const MEMORY_ENVELOPE_RE = /<memory>[\s\S]*?<\/memory>/i
+const MAX_DONE_SESSIONS = 2000
+
 /**
  * Build the prompt-hook handler. Returns true when the block was injected.
  * The handler mutates `event.prompt.text` in place (the hook contract) and
  * keeps the user's own message intact after the block.
  */
 export function createFirstTurnInjector(deps: FirstTurnInjectorDeps) {
+  // Bounded insertion-ordered Set: an LRU-ish cap keeps memory flat in a
+  // long-lived plugin process while still guarding thousands of sessions.
   const done = new Set<string>()
+  const inFlight = new Set<string>()
   const now = deps.now ?? (() => Date.now())
   const maxInjected = deps.maxInjected ?? 1000
+
+  const rememberDone = (sessionID: string) => {
+    if (done.has(sessionID)) return
+    if (done.size >= MAX_DONE_SESSIONS) {
+      const oldest = done.values().next().value
+      if (oldest) done.delete(oldest)
+    }
+    done.add(sessionID)
+  }
+
+  const persistChecked = async (
+    sessionID: string,
+    existing?: { injectedSessions?: InjectedSessions },
+  ): Promise<void> => {
+    try {
+      const state = existing ?? (await deps.getState())
+      if (state.injectedSessions?.[sessionID]) return
+      state.injectedSessions = trimInjected(
+        { ...(state.injectedSessions ?? {}), [sessionID]: now() },
+        maxInjected,
+      )
+      await deps.saveState(state)
+    } catch (err) {
+      deps.log?.("warn", "acp l0 marker save failed", { sessionID, error: String(err) })
+    }
+  }
 
   return async function inject(event: FirstTurnPromptEvent): Promise<boolean> {
     const sessionID = event.sessionID
@@ -147,53 +186,91 @@ export function createFirstTurnInjector(deps: FirstTurnInjectorDeps) {
     if (!sessionID || !prompt) return false
     const text = String(prompt.text ?? "")
     if (!text) return false
-    if (done.has(sessionID)) return false
-    // A prompt that already carries a block (e.g. replayed / forwarded) is
-    // never injected twice: double blocks are pure token waste.
-    if (text.includes("<memory>")) {
-      done.add(sessionID)
+    if (done.has(sessionID) || inFlight.has(sessionID)) return false
+    // A prompt that already carries an actual <memory>...</memory> envelope
+    // (e.g. replayed / forwarded) is never injected twice: double blocks are
+    // pure token waste. A casual user mention of "<memory>" is NOT an envelope.
+    if (MEMORY_ENVELOPE_RE.test(text)) {
+      rememberDone(sessionID)
       return false
     }
     // Reserve the session BEFORE the first await so two concurrent prompts in
-    // the same session cannot both inject.
-    done.add(sessionID)
-
-    const info = await deps.getSessionInfo(sessionID)
-    const acp = isAcpSession(info) || isAcpProvider(event.model?.providerID)
-    if (!acp) {
-      deps.log?.("debug", "acp l0 skipped: not an ACP session", {
-        sessionID,
-        providerID: info?.providerID ?? info?.model?.providerID,
-        agent: info?.agent,
-      })
-      return false
-    }
-    let state: { injectedSessions?: InjectedSessions }
+    // the same session cannot both inject. This is only in-flight state: a
+    // transient lookup failure must NOT lock the session out of `done`.
+    inFlight.add(sessionID)
     try {
-      state = await deps.getState()
-    } catch (err) {
-      deps.log?.("debug", "acp l0 skipped: state unavailable", { sessionID, error: String(err) })
-      return false
-    }
-    if (state.injectedSessions?.[sessionID]) {
-      deps.log?.("debug", "acp l0 skipped: already injected (persisted)", { sessionID })
-      return false
-    }
-    const block = await deps.buildBlock(sessionID, info ?? {}, text)
-    if (!block) return false
+      let info: SessionInfo | undefined
+      try {
+        info = await deps.getSessionInfo(sessionID)
+      } catch (err) {
+        deps.log?.("debug", "acp l0 skipped: session info unavailable", { sessionID, error: String(err) })
+        return false
+      }
+      const acp = isAcpSession(info) || isAcpProvider(event.model?.providerID)
+      if (!acp) {
+        // A resolved non-ACP session can be remembered; an unresolved lookup
+        // (info undefined) may be transient and must be retried next turn.
+        if (info) rememberDone(sessionID)
+        deps.log?.("debug", "acp l0 skipped: not an ACP session", {
+          sessionID,
+          providerID: info?.providerID ?? info?.model?.providerID,
+          agent: info?.agent,
+        })
+        return false
+      }
+      let state: { injectedSessions?: InjectedSessions }
+      try {
+        state = await deps.getState()
+      } catch (err) {
+        deps.log?.("debug", "acp l0 skipped: state unavailable", { sessionID, error: String(err) })
+        return false
+      }
+      if (state.injectedSessions?.[sessionID]) {
+        rememberDone(sessionID)
+        deps.log?.("debug", "acp l0 skipped: already injected (persisted)", { sessionID })
+        return false
+      }
+      if (deps.isFirstTurn) {
+        let first = true
+        try {
+          first = await deps.isFirstTurn(sessionID)
+        } catch (err) {
+          deps.log?.("debug", "acp l0 skipped: first-turn check unavailable", { sessionID, error: String(err) })
+          return false
+        }
+        if (!first) {
+          rememberDone(sessionID)
+          await persistChecked(sessionID, state)
+          deps.log?.("debug", "acp l0 skipped: not first turn", { sessionID })
+          return false
+        }
+      }
+      const block = await deps.buildBlock(sessionID, info ?? {}, text)
+      if (!block) {
+        // Turn 1 abstained: still mark the session checked so plugin reloads
+        // never retry injection on later turns of the same conversation.
+        rememberDone(sessionID)
+        await persistChecked(sessionID, state)
+        deps.log?.("debug", "acp l0 abstained on first turn (marked checked)", { sessionID })
+        return false
+      }
 
-    prompt.text = `${block}\n\n${text}`
-    state.injectedSessions = trimInjected(
-      { ...(state.injectedSessions ?? {}), [sessionID]: now() },
-      maxInjected,
-    )
-    try {
-      await deps.saveState(state)
-    } catch (err) {
-      // The injection stands: persistence is only a cross-instance guard.
-      deps.log?.("warn", "acp l0 injected but state save failed", { sessionID, error: String(err) })
+      prompt.text = `${block}\n\n${text}`
+      rememberDone(sessionID)
+      state.injectedSessions = trimInjected(
+        { ...(state.injectedSessions ?? {}), [sessionID]: now() },
+        maxInjected,
+      )
+      try {
+        await deps.saveState(state)
+      } catch (err) {
+        // The injection stands: persistence is only a cross-instance guard.
+        deps.log?.("warn", "acp l0 injected but state save failed", { sessionID, error: String(err) })
+      }
+      deps.log?.("debug", "acp l0 injected", { sessionID, chars: block.length })
+      return true
+    } finally {
+      inFlight.delete(sessionID)
     }
-    deps.log?.("debug", "acp l0 injected", { sessionID, chars: block.length })
-    return true
   }
 }

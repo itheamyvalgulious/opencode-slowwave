@@ -70,7 +70,7 @@ import {
   type SessionInfo,
 } from "./acp.ts"
 import { rerankCandidates } from "./rerank.ts"
-import { getState, getStore, mergeInjectedSessions, saveState, withLock, writeStore, type State } from "./store.ts"
+import { getState, getStore, mergeInjectedSessions, updateState, withLock, writeStore, type State } from "./store.ts"
 import { withTimeout, withTimeoutOr } from "./timeout.ts"
 
 // ---------------------------------------------------------------------------
@@ -129,6 +129,10 @@ let consolidationIDs = new Set<string>()
 let queue: string[] = []
 let processing = false
 const debounces = new Map<string, ReturnType<typeof setTimeout>>()
+/** v3.2: per-session auto-consolidation cooldown (default 120_000 ms). */
+const lastScheduledConsolidation = new Map<string, number>()
+/** Generous upper bound for background consolidation / dedup LLM calls. */
+const BACKGROUND_LLM_TIMEOUT_MS = 180_000
 let ctxRef: PluginContext | undefined = undefined
 /** DREAM-only model, configured via OPENCODE_MEMORY_DREAM_MODEL / options.dreamModel. */
 let dreamModel: ModelRef | undefined = undefined
@@ -282,6 +286,18 @@ function scheduleConsolidation(sessionID: string) {
   if (runtimeConfig.off) return
   if (!runtimeConfig.auto) return // 自动记忆默认关闭,只保留 memory_* 显式写入
   if (consolidationIDs.has(sessionID)) return
+  const lastScheduled = lastScheduledConsolidation.get(sessionID) ?? 0
+  if (
+    runtimeConfig.minConsolidationIntervalMs > 0 &&
+    lastScheduled > 0 &&
+    now() - lastScheduled < runtimeConfig.minConsolidationIntervalMs
+  ) {
+    log("debug", "dream skipped at schedule: cooldown", {
+      sessionID,
+      sinceLastMs: now() - lastScheduled,
+    })
+    return
+  }
   // Subagent sessions never consolidate (checked at schedule time so no timer
   // is armed at all; consolidate() re-checks as the authoritative gate).
   void (async () => {
@@ -295,6 +311,40 @@ function scheduleConsolidation(sessionID: string) {
       })
       return
     }
+    const ctx = ctxRef
+    if (!ctx) return
+    // Check message timestamp progression BEFORE queuing: repeated terminal
+    // events with no new turns must never arm a consolidation burst.
+    try {
+      const state = await getState()
+      const messages = ((await ctx.session.context({ sessionID })) as any[]) ?? []
+      const lastTs = messages.reduce(
+        (max: number, m: any) => Math.max(max, m?.time?.completed ?? m?.time?.created ?? 0),
+        0,
+      )
+      if (lastTs <= (state.sessions[sessionID] ?? 0)) {
+        log("debug", "dream skipped at schedule: no new messages", {
+          sessionID,
+          lastTs,
+          marked: state.sessions[sessionID] ?? 0,
+        })
+        return
+      }
+    } catch (err) {
+      log("debug", "dream skipped at schedule: cannot verify message progress", {
+        sessionID,
+        error: String(err),
+      })
+      return
+    }
+    if (runtimeConfig.minConsolidationIntervalMs > 0) {
+      lastScheduledConsolidation.set(sessionID, now())
+      if (lastScheduledConsolidation.size > 2000) {
+        const oldest = lastScheduledConsolidation.keys().next().value
+        if (oldest) lastScheduledConsolidation.delete(oldest)
+      }
+    }
+    if (consolidationIDs.has(sessionID)) return
     armConsolidation(sessionID)
   })()
 }
@@ -379,10 +429,14 @@ async function consolidate(sessionID: string): Promise<void> {
     model?: ModelRef
     prompt: string
   }): Promise<{ text: string }> => {
-    return ctx.generate.text({
-      model: input.model ?? modelRef,
-      prompt: input.prompt,
-    })
+    return withTimeout(
+      ctx.generate.text({
+        model: input.model ?? modelRef,
+        prompt: input.prompt,
+      }),
+      BACKGROUND_LLM_TIMEOUT_MS,
+      "consolidation llm call",
+    )
   }
 
   // --- load messages (v2: ctx.session.context) ---
@@ -504,9 +558,19 @@ ${entriesBlock}
 ${transcript}
 </transcript>`
 
-  // Phase 1: record intent
-  state.inProgress![sessionID] = { targetTs: lastTs, startedAt: now() }
-  await saveState(state)
+  // Phase 1: record intent via locked read-merge-write (never clobber other
+  // sessions / injectedSessions / concurrent inProgress entries).
+  const claimed = await updateState((current) => {
+    current.inProgress = current.inProgress ?? {}
+    const existing = current.inProgress[sessionID]
+    if (existing && now() - existing.startedAt < runtimeConfig.inProgressTimeoutMs) return false
+    current.inProgress[sessionID] = { targetTs: lastTs, startedAt: now() }
+    return true
+  })
+  if (!claimed) {
+    log("debug", "consolidation skipped: already in progress", { sessionID })
+    return
+  }
 
   consolidationIDs.add(sessionID)
   try {
@@ -524,25 +588,63 @@ ${transcript}
         log("debug", "dedup applied", {
           skipped: skip.size,
           texts: parsed.new
-            .filter((_: any, i: number) => skip.has(i))
+            .filter((_: any, i: number) => !skip.has(i))
             .map((x: any) => x?.text),
         })
         parsed.new = parsed.new.filter((_: any, i: number) => !skip.has(i))
       }
     }
 
+    // Optional vector-assisted dedup for applyConsolidation (fail-safe).
+    let dedupVectors: Map<string, number[]> | undefined
+    if (embedder && Array.isArray(parsed.new) && parsed.new.length > 0) {
+      try {
+        const candidateTexts = (parsed.new as any[])
+          .map((item: any) => (typeof item?.text === "string" ? item.text.trim() : ""))
+          .filter((t: string) => !!t)
+        const allTexts = [...candidateTexts, ...visible.map((e) => e.text)]
+        if (allTexts.length > 0) {
+          const timeoutMs = runtimeConfig.embedTimeoutMs > 0 ? runtimeConfig.embedTimeoutMs : 10_000
+          const vecs = await withTimeout(embedder.embed(allTexts), timeoutMs, "consolidation embeddings")
+          dedupVectors = new Map<string, number[]>()
+          for (let i = 0; i < candidateTexts.length; i++) {
+            const vec = vecs[i]
+            if (vec && vec.length) dedupVectors.set(candidateTexts[i]!, vec)
+          }
+          for (let i = 0; i < visible.length; i++) {
+            const vec = vecs[candidateTexts.length + i]
+            if (vec && vec.length) {
+              dedupVectors.set(visible[i]!.id, vec)
+              dedupVectors.set(visible[i]!.text, vec)
+            }
+          }
+        }
+      } catch (err) {
+        log("debug", "consolidation embeddings failed; lexical dedup only", { error: String(err) })
+      }
+    }
+
     await withLock(async () => {
       const fresh = await getStore()
-      applyConsolidation(fresh, parsed, directory, now(), log, {
-        sessionID,
-        messageIDs,
-      })
+      applyConsolidation(
+        fresh,
+        parsed,
+        directory,
+        now(),
+        log,
+        { sessionID, messageIDs, pathAliases: runtimeConfig.pathAliases },
+        { pathAliases: runtimeConfig.pathAliases, vectors: dedupVectors },
+      )
       prune(fresh, now(), runtimeConfig.maxEntries, pruneOptions())
       await writeStore(fresh)
     })
 
-    // Phase 2: commit the timestamp
-    state.sessions[sessionID] = lastTs
+    // Phase 2: commit the timestamp right after writeStore succeeded — via
+    // locked read-merge-write so concurrent sessions / injectedSessions survive.
+    await updateState((current) => {
+      current.sessions = current.sessions ?? {}
+      current.sessions[sessionID] = lastTs
+    })
     log("info", "consolidated session", {
       sessionID,
       newFacts: parsed.new?.length ?? 0,
@@ -550,9 +652,10 @@ ${transcript}
   } catch (err) {
     log("warn", "consolidation error", { sessionID, error: String(err) })
   } finally {
-    delete state.inProgress![sessionID]
     consolidationIDs.delete(sessionID)
-    await saveState(state).catch(() => {})
+    await updateState((current) => {
+      if (current.inProgress) delete current.inProgress[sessionID]
+    }).catch(() => {})
   }
 }
 
@@ -712,20 +815,14 @@ async function buildMemoryBlock(
         })
     : null
 
-  const recallStarted = Date.now()
   const result = await recallMemories({
     query,
     directory,
     entries: store.entries,
     embed: liveEmbed,
-    // The rerank deadline is the TOTAL recall budget, not just the provider
-    // wait: whatever the embedding/lexical stages already spent is subtracted,
-    // so a stalled provider can never push the hook past ~5s.
-    callLLM: (req) =>
-      recallCallLLM({
-        ...req,
-        timeoutMs: Math.max(600, runtimeConfig.rerankTimeoutMs - (Date.now() - recallStarted)),
-      }),
+    // v3.2: the FULL rerankTimeoutMs is passed to the reranker — embed time is
+    // NOT subtracted from it (the outer hook budget already covers both).
+    callLLM: (req) => recallCallLLM({ ...req, timeoutMs: runtimeConfig.rerankTimeoutMs }),
     opts: {
       pathAliases: runtimeConfig.pathAliases,
       maxChars: options.maxChars ?? runtimeConfig.maxChars,
@@ -733,6 +830,9 @@ async function buildMemoryBlock(
       rerank: runtimeConfig.recallRerank,
       embedTimeoutMs: runtimeConfig.embedTimeoutMs,
       syncEmbedAll: runtimeConfig.syncEmbedAll,
+      embedProvider: () =>
+        embedder?.providerUsed?.() ?? embedder?.describe?.().provider ?? runtimeConfig.embeddingProvider,
+      warn: (message, extra) => log("warn", message, extra),
       now: now(),
       log: (message, extra) => log("debug", message, extra),
     },
@@ -745,6 +845,11 @@ async function buildMemoryBlock(
     candidates: result.meta.candidates.length,
     selected: result.recalled_ids.length,
     chars: result.injected_text.length,
+    lexical_engine: result.meta.lexical_engine,
+    embed_provider_used: result.meta.embed_provider_used,
+    embed_ms: result.meta.embed_ms,
+    rerank_status: result.meta.rerank_status,
+    rerank_ms: result.meta.rerank_ms,
   })
   if (result.abstained || !result.injected_text) return undefined
 
@@ -841,9 +946,12 @@ async function recallCallLLM(req: {
   log("debug", "llm call", { recall: isRecall, timeoutMs, promptChars: prompt.length })
   try {
     const res = await withTimeout(call, timeoutMs, isRecall ? "recall llm call" : "memory llm call")
-    const value: LLMResult = { content: res.text }
+    const content = String(res?.text ?? "")
+    const value: LLMResult = { content }
     log("debug", "llm call done", { ms: Date.now() - callStarted, outChars: value.content.length })
-    if (cacheKey) recallCacheSet(cacheKey, value)
+    // Never cache an empty completion: a reasoning model can emit nothing and
+    // a cached "" would poison every later turn with that cache key.
+    if (cacheKey && content.trim().length > 0) recallCacheSet(cacheKey, value)
     return value
   } finally {
     // Tell the provider to stop if the race already gave up on it.
@@ -1021,12 +1129,40 @@ export default {
     // getSessionInfo() (session.get -> model.providerID / agent), as in
     // opencode-extended-subagent. The block is injected exactly once per
     // session and only for antigravity-acp sessions.
+    const sessionFirstTurn = async (sessionID: string): Promise<boolean> => {
+      const sessionApi = (ctx.session ?? {}) as any
+      let msgs: any[] | undefined
+      try {
+        const rawMessages = sessionApi.messages
+        if (Array.isArray(rawMessages)) {
+          msgs = rawMessages
+        } else if (typeof rawMessages === "function") {
+          const res = await rawMessages({ sessionID })
+          if (Array.isArray(res)) msgs = res
+          else if (Array.isArray(res?.messages)) msgs = res.messages
+          else if (Array.isArray(res?.data)) msgs = res.data
+        }
+      } catch {
+        msgs = undefined
+      }
+      if (!msgs && typeof sessionApi.context === "function") {
+        try {
+          const res = await sessionApi.context({ sessionID })
+          if (Array.isArray(res)) msgs = res
+        } catch {
+          msgs = undefined
+        }
+      }
+      if (!Array.isArray(msgs)) return true
+      return msgs.length <= 1
+    }
     const injectFirstTurnMemory = createFirstTurnInjector({
       getSessionInfo,
       getState: () => getState() as Promise<State>,
       // Merge, do not clobber: the injector snapshot is stale by the time it
       // persists (see mergeInjectedSessions).
       saveState: (state) => mergeInjectedSessions((state as State).injectedSessions ?? {}),
+      isFirstTurn: sessionFirstTurn,
       buildBlock: async (_sessionID, info, promptText) => {
         // Query-aware: the first prompt's own text selects the memories, so an
         // ACP session gets the same precision-first block as a native one.

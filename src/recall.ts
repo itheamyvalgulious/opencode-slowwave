@@ -20,11 +20,11 @@
 import crypto from "node:crypto"
 
 import { extractJson, type Entry } from "./core.ts"
-import { cosineSimilarity, type EmbedFn } from "./embed.ts"
+import { cosineSimilarity, stripMemoryEnvelope, type EmbedFn } from "./embed.ts"
 import { createLexicalIndex, meaningfulTokens, tokenize, type LexicalIndex } from "./fts.ts"
 import { redactMemorySecrets } from "./redact.ts"
-import { canonicalizeDir, detectScopeLeak, isProjectVisible, type PathAliases } from "./scope.ts"
-import { withTimeout } from "./timeout.ts"
+import { canonicalizeDir, detectScopeLeak, isProjectVisible, type PathAliases, type ScopeLeak } from "./scope.ts"
+import { isTimeoutError, withTimeout } from "./timeout.ts"
 
 export type RecallMessage = { role: "system" | "user" | "assistant"; content: string }
 
@@ -90,6 +90,14 @@ export type RecallOptions = {
   pathAliases?: PathAliases
   now?: number
   log?: (message: string, extra?: Record<string, unknown>) => void
+  /**
+   * Always-visible warning sink for provider/reranker failures. The plugin
+   * routes this to its warn-level logger so production operators see failures
+   * even when debug logging is off; standalone callers fall back to console.warn.
+   */
+  warn?: (message: string, extra?: Record<string, unknown>) => void
+  /** Profile/provider that served live embeddings (telemetry only). */
+  embedProvider?: string | (() => string | undefined)
 }
 
 export type RecallCandidateMeta = {
@@ -121,6 +129,12 @@ export type RecallResult = {
     lexical_engine: string
     rerank_used: boolean
     llm_calls: number
+    /** v3.2 timing + provider observability. */
+    embed_ms: number
+    rerank_ms: number
+    embed_provider_used: string | null
+    rerank_status: string
+    rerank_error?: string
     summary?: string
   }
 }
@@ -162,7 +176,9 @@ function extractTaggedBody(text: string): string | undefined {
 /** Strip mesh/subagent protocol framing and decide whether the turn is trivial. */
 export function sanitizeQuery(query: string): SanitizedQuery {
   const original = String(query ?? "")
-  let text = original.trim()
+  // A forwarded / ACP prompt may carry an already-injected <memory>...</memory>
+  // envelope. It must never leak into embeddings, FTS tokenization or caches.
+  let text = stripMemoryEnvelope(original).trim()
   let isSubagent = false
   let strippedFraming = false
 
@@ -229,6 +245,58 @@ type Candidate = {
   score: number
 }
 
+type ScopeInfo = {
+  leak: boolean
+  scopeLeak: boolean
+  penalty: number
+  softLeak: boolean
+}
+
+let cachedLexicalEngine: string | null = null
+
+/** Detect the active lexical engine label once ("sqlite-fts5" | "bm25"). */
+function lexicalEngineLabel(): string {
+  if (cachedLexicalEngine) return cachedLexicalEngine
+  const probe = createLexicalIndex({ engine: "auto" })
+  ;(probe.index as { close?: () => void }).close?.()
+  cachedLexicalEngine = probe.engine === "sqlite" ? "sqlite-fts5" : "bm25"
+  return cachedLexicalEngine
+}
+
+function engineLabelOf(engine: "sqlite" | "js"): string {
+  const label = engine === "sqlite" ? "sqlite-fts5" : "bm25"
+  cachedLexicalEngine = label
+  return label
+}
+
+function leakMentionsQuery(leak: ScopeLeak, query: string): boolean {
+  const q = String(query ?? "").toLowerCase()
+  if (!q) return false
+  const terms: string[] = []
+  if (leak.marker) terms.push(leak.marker)
+  if (leak.topics) terms.push(...leak.topics)
+  if (leak.suggestedProjectID) {
+    const base = leak.suggestedProjectID.split("/").filter(Boolean).pop()
+    if (base) terms.push(base)
+  }
+  return terms.some((term) => {
+    const normalized = String(term ?? "").trim().toLowerCase()
+    return normalized.length >= 2 && q.includes(normalized)
+  })
+}
+
+function resolveEmbedProvider(opts: RecallOptions): string | null {
+  const p = opts.embedProvider
+  if (typeof p === "function") {
+    try {
+      return p() ?? null
+    } catch {
+      return null
+    }
+  }
+  return p ?? null
+}
+
 function isActive(entry: RecallEntryLike, now: number): boolean {
   const status = String(entry.status ?? "ACTIVE").toUpperCase()
   if (status !== "ACTIVE") return false
@@ -258,9 +326,12 @@ async function buildCandidates(input: {
   lexicalTop: number
   engine: string
   visible: number
+  embedMs: number
+  embedProviderUsed: string | null
 }> {
   const { query, entries, canonicalDir, embed, opts, now } = input
   const progressQuery = PROGRESS_RE.test(query)
+  const scopeInfo = new Map<string, ScopeInfo>()
   const pool: RecallEntryLike[] = []
   for (const entry of entries) {
     if (!entry || typeof entry.text !== "string" || !entry.text.trim()) continue
@@ -271,13 +342,47 @@ async function buildCandidates(input: {
     // progress; everywhere else it is journaling noise (and burns the judge's
     // noise budget). `includeStatus` forces it on for debugging.
     if (!opts.includeStatus && !progressQuery && String(entry.category ?? "") === "status") continue
+
+    let info: ScopeInfo = { leak: false, scopeLeak: false, penalty: 0, softLeak: false }
+    if (entry.scope === "global") {
+      const leak = detectScopeLeak(entry, { pathAliases: opts.pathAliases })
+      if (leak.leak) {
+        if (leak.suggestedProjectID !== undefined) {
+          const suggested = canonicalizeDir(leak.suggestedProjectID, { pathAliases: opts.pathAliases })
+          if (suggested !== canonicalDir) {
+            // A global entry describing ANOTHER project is never a candidate
+            // for this session — hard exclusion, not a soft penalty.
+            continue
+          }
+          // It names the CURRENT project: that is project knowledge, not a leak.
+        } else {
+          const mentioned = leakMentionsQuery(leak, query)
+          info = {
+            leak: true,
+            scopeLeak: !mentioned,
+            penalty: mentioned ? 0 : 0.35,
+            softLeak: !mentioned,
+          }
+        }
+      }
+    }
+    scopeInfo.set(entry.id, info)
     pool.push(entry)
   }
   if (pool.length === 0) {
-    return { candidates: [], denseTop: null, lexicalTop: 0, engine: "none", visible: 0 }
+    return {
+      candidates: [],
+      denseTop: null,
+      lexicalTop: 0,
+      engine: lexicalEngineLabel(),
+      visible: 0,
+      embedMs: 0,
+      embedProviderUsed: null,
+    }
   }
 
-  const lexical: LexicalIndex = createLexicalIndex({ engine: "auto" }).index
+  const { index: lexical, engine: lexicalEngine } = createLexicalIndex({ engine: "auto" })
+  const engineLabel = engineLabelOf(lexicalEngine)
   lexical.addAll(pool.map((e) => ({ id: e.id, text: e.text })))
   const lexScores = lexical.scores(query)
   const lexRanked = pool
@@ -302,8 +407,11 @@ async function buildCandidates(input: {
   }
 
   const denseBy = new Map<string, number>()
+  let embedMs = 0
+  let embedProviderUsed: string | null = null
   if (embed) {
-    const embedTimeoutMs = opts.syncEmbedAll ? 0 : (opts.embedTimeoutMs ?? 1500)
+    const embedTimeoutMs = opts.syncEmbedAll ? 0 : (opts.embedTimeoutMs ?? 10_000)
+    const embedStarted = Date.now()
     try {
       const texts = [query, ...pool.map((e) => e.text)]
       const vectors =
@@ -319,12 +427,16 @@ async function buildCandidates(input: {
           const entry = pool[i]!
           const exactProject =
             entry.scope === "project" && canonicalizeDir(entry.projectID, { pathAliases: opts.pathAliases }) === canonicalDir
-          const leak = entry.scope === "global" ? detectScopeLeak(entry, { pathAliases: opts.pathAliases }).leak : false
-          denseBy.set(entry.id, cosine + (exactProject ? 0.06 : 0) - (leak ? 0.08 : 0))
+          const info = scopeInfo.get(entry.id)
+          const softLeak = info?.softLeak ?? false
+          denseBy.set(entry.id, cosine + (exactProject ? 0.06 : 0) - (softLeak ? 0.08 : 0))
         }
       }
     } catch (err) {
       opts.log?.("dense embeddings failed; lexical-only retrieval", { error: String(err) })
+    } finally {
+      embedMs = Date.now() - embedStarted
+      embedProviderUsed = resolveEmbedProvider(opts)
     }
   }
 
@@ -344,8 +456,10 @@ async function buildCandidates(input: {
       candidates: [],
       denseTop: null,
       lexicalTop: lexRanked[0]?.score ?? 0,
-      engine: "none",
+      engine: engineLabel,
       visible: pool.length,
+      embedMs,
+      embedProviderUsed,
     }
   }
   if (union.size === 0) {
@@ -362,22 +476,20 @@ async function buildCandidates(input: {
     const adjustedDense = denseBy.has(id) ? (denseBy.get(id) as number) : null
     const lexicalRaw = lexScores.get(id) ?? 0
     const hits = meaningMap.get(id) ?? 0
-    // A lexical hit is worth the share of the query it covers: one shared
-    // generic bigram in a long query must not look like a full match. The
-    // denominator is capped so identifier-heavy queries can still reach 1.
+    const info = scopeInfo.get(id) ?? { leak: false, scopeLeak: false, penalty: 0, softLeak: false }
     const lexicalScore = lexicalRaw
     // Reciprocal-rank fusion + best raw signal: scale-free, so a dense cosine
     // and a BM25 score never have to be calibrated against each other.
     const rrf = (rrfTerm(denseRank.get(id)) + rrfTerm(lexRank.get(id))) / maxRrf
     const maxSignal = Math.max(adjustedDense === null ? 0 : Math.max(0, adjustedDense), lexicalScore)
-    const fusedFinal = 0.55 * rrf + 0.45 * maxSignal
+    const fusedFinal = Math.max(0, 0.55 * rrf + 0.45 * maxSignal - info.penalty)
     candidates.push({
       entry,
       dense: adjustedDense === null ? null : Math.round(adjustedDense * 1e4) / 1e4,
       adjustedDense,
       lexical: Math.round(lexicalScore * 1e4) / 1e4,
-      meaningfulHits: meaningMap.get(id) ?? 0,
-      scopeLeak: entry.scope === "global" ? detectScopeLeak(entry, { pathAliases: opts.pathAliases }).leak : false,
+      meaningfulHits: hits,
+      scopeLeak: info.scopeLeak,
       fused: fusedFinal,
       score: Math.round(fusedFinal * 1e4) / 1e4,
     })
@@ -387,8 +499,10 @@ async function buildCandidates(input: {
     candidates: candidates.slice(0, opts.maxCandidates ?? 12),
     denseTop: denseRanked.length ? Math.round((denseRanked[0]!.score) * 1e4) / 1e4 : null,
     lexicalTop: lexRanked[0]?.score ?? 0,
-    engine: "auto",
+    engine: engineLabel,
     visible: pool.length,
+    embedMs,
+    embedProviderUsed,
   }
 }
 
@@ -401,11 +515,14 @@ const RERANK_SYSTEM =
   "Your only job: decide which candidates DIRECTLY help with THIS message right now.\n\n" +
   "Scope note: the store mixes global and project entries. Scope is storage bookkeeping, not relevance. A global entry that names this project, " +
   "its services, paths, ports, stack or this user's standing rules IS project knowledge — judge by content.\n\n" +
-  "Select 0 to 3 candidate NUMBERS. Prefer 1-2: one genuinely relevant entry beats several loosely related ones.\n\n" +
-  'ABSTAIN (return {"selected": []}) only when:\n' +
+  "Select 0 to 3 candidate NUMBERS. Prefer 1-2: one genuinely relevant entry beats several loosely related ones. " +
+  "A standing user rule or environment constraint that directly governs the tool/environment named in the message " +
+  "(e.g. TeX must compile via Docker TeX Live) IS relevant even if recorded in another session.\n\n" +
+  'ABSTAIN (return {"selected": []}) when:\n' +
   "- the message is small talk, an acknowledgement, a liveness check, or a one-line imperative about live session state (git status, kill a process, install a package) that no stored fact can answer;\n" +
   "- every candidate is about a different software project than CURRENT PROJECT (e.g. Godot game levels, CFD, animation, ow-machines when the task is networking/Sunshine/TeX/plugin work);\n" +
-  "- the only overlap is one generic word, with nothing actionable behind it.\n\n" +
+  "- the message asks for NEW work (literature search, write/summarize a report, make a plot/table, plan a refactor) and no candidate states a concrete constraint, decision, data contract or root cause that directly applies to that work — sharing only a broad domain or a generic word is NOT enough;\n" +
+  "- the candidates are only generic workflow/debugging habits from unrelated tasks, or generic lessons sharing a word like 排障/日志/环境/计划/报告/文件/模型.\n\n" +
   "category=status entries are progress snapshots: select one only when the message asks about prior progress/state (上次/进度/检查点/回顾). Never use one as a rule or decision.\n\n" +
   "Otherwise select the candidates that give the biggest concrete help. A substantive multi-step request (planning, debugging, design, review, migration) usually " +
   "does benefit from this project's constraints, prior root causes or the user's standing rules, so prefer one on-topic entry over silence when a candidate really is about this project.\n" +
@@ -425,8 +542,19 @@ function candidateBlock(candidates: Candidate[], maxChars: number): string {
 
 type Pick = { index: number; quote?: string }
 
-function parseSelection(raw: string, candidates: Candidate[]): Pick[] {
-  const parsed = extractJson(raw) as { selected?: unknown; ids?: unknown } | undefined
+type SelectionParse = { ok: true; picks: Pick[] } | { ok: false }
+
+function parseSelection(raw: string, candidates: Candidate[]): SelectionParse {
+  const text = String(raw ?? "").trim()
+  if (!text) return { ok: false }
+  const parsed = extractJson(text) as { selected?: unknown; ids?: unknown; quotes?: unknown } | undefined
+  if (!parsed || typeof parsed !== "object") return { ok: false }
+  const list = Array.isArray(parsed.selected)
+    ? parsed.selected
+    : Array.isArray(parsed.ids)
+      ? parsed.ids
+      : null
+  if (!list) return { ok: false }
   const picked: Pick[] = []
   const byId = new Map(candidates.map((c, i) => [c.entry.id, i]))
   const push = (value: unknown) => {
@@ -448,20 +576,19 @@ function parseSelection(raw: string, candidates: Candidate[]): Pick[] {
     }
     if (value && typeof value === "object") {
       const item = value as Record<string, unknown>
-      const raw = item.n ?? item.index ?? item.id ?? item.num
+      const rawIndex = item.n ?? item.index ?? item.id ?? item.num
       let idx = -1
-      if (typeof raw === "number") idx = Math.trunc(raw) - 1
-      else if (typeof raw === "string") {
-        idx = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) - 1 : (byId.get(raw.trim()) ?? -1)
+      if (typeof rawIndex === "number") idx = Math.trunc(rawIndex) - 1
+      else if (typeof rawIndex === "string") {
+        idx = /^\d+$/.test(rawIndex.trim()) ? Number(rawIndex.trim()) - 1 : (byId.get(rawIndex.trim()) ?? -1)
       }
       if (idx < 0 || idx >= candidates.length) return
       const quote = typeof item.quote === "string" ? item.quote : undefined
       picked.push({ index: idx, quote })
     }
   }
-  if (parsed && Array.isArray(parsed.selected)) for (const value of parsed.selected) push(value)
-  else if (parsed && Array.isArray(parsed.ids)) for (const value of parsed.ids) push(value)
-  const quotes = (parsed as { quotes?: Record<string, unknown> } | undefined)?.quotes
+  for (const value of list) push(value)
+  const quotes = parsed.quotes
   if (quotes && typeof quotes === "object") {
     for (const pick of picked) {
       const n = String(pick.index + 1)
@@ -471,7 +598,7 @@ function parseSelection(raw: string, candidates: Candidate[]): Pick[] {
     }
   }
   const seen = new Set<number>()
-  return picked.filter((pick) => (seen.has(pick.index) ? false : (seen.add(pick.index), true)))
+  return { ok: true, picks: picked.filter((pick) => (seen.has(pick.index) ? false : (seen.add(pick.index), true))) }
 }
 
 const squash = (text: string) => text.replace(/\s+/g, "").toLowerCase()
@@ -533,6 +660,10 @@ export async function recallMemories(input: {
   const sanitized = sanitizeQuery(input.query)
   const budget = opts.maxChars ?? 1500
   const maxSelected = Math.max(1, opts.maxSelected ?? 3)
+  const warn = (message: string, extra?: Record<string, unknown>) => {
+    if (opts.warn) opts.warn(message, extra)
+    else console.warn("[opencode-memory] " + message, extra ? JSON.stringify(extra) : "")
+  }
 
   const baseMeta = {
     query: sanitized.original.slice(0, 500),
@@ -543,9 +674,13 @@ export async function recallMemories(input: {
     selected: [] as string[],
     dense_top: null as number | null,
     lexical_top: 0,
-    lexical_engine: "none",
+    lexical_engine: lexicalEngineLabel(),
     rerank_used: false,
     llm_calls: 0,
+    embed_ms: 0,
+    rerank_ms: 0,
+    embed_provider_used: null as string | null,
+    rerank_status: "skipped",
   }
 
   const abstain = (reason: string, extra?: Partial<RecallResult["meta"]>): RecallResult => ({
@@ -588,11 +723,13 @@ export async function recallMemories(input: {
     candidates: candidateMeta,
     dense_top: retrieval.denseTop,
     lexical_top: Math.round(retrieval.lexicalTop * 1e4) / 1e4,
+    lexical_engine: retrieval.engine,
+    embed_ms: retrieval.embedMs,
+    embed_provider_used: retrieval.embedProviderUsed,
   }
 
   if (retrieval.candidates.length === 0) return abstain("no_candidates", metaPatch)
 
-  const top = retrieval.candidates[0]!
   const meaningfulHit = retrieval.candidates.some((c) => c.meaningfulHits > 0)
   const minDense = opts.minDense ?? 0.34
   const denseTop = retrieval.denseTop
@@ -603,22 +740,25 @@ export async function recallMemories(input: {
   let selected: Candidate[]
   let llmCalls = 0
   let rerankUsed = false
+  let rerankMs = 0
+  let rerankStatus = "skipped"
+  let rerankError: string | undefined
   const useRerank = opts.rerank !== false && !!input.callLLM
   if (useRerank) {
-    rerankUsed = true
     const prompt = [
       "USER MESSAGE (current turn):",
       '"""',
-      sanitized.text.slice(0, 2400),
+      sanitized.text.slice(0, 1600),
       '"""',
       "",
       "CURRENT PROJECT: " + (canonicalDir || "(unknown)"),
       "",
       "CANDIDATES:",
-      candidateBlock(retrieval.candidates, opts.maxCandidateChars ?? 420),
+      candidateBlock(retrieval.candidates.slice(0, 10), opts.maxCandidateChars ?? 240),
       "",
-      "Select the candidate numbers that DIRECTLY help with this message. Reply with JSON only.",
+      'Return JSON only: {"selected":[numbers],"quotes":{"n":"verbatim excerpt"},"reason":"..."} or {"selected":[]}.',
     ].join("\n")
+    const rerankStarted = Date.now()
     try {
       const res = await input.callLLM!({
         messages: [
@@ -629,11 +769,31 @@ export async function recallMemories(input: {
         temperature: 0,
         json: true,
         cacheKey:
-          "recall:v6:" +
+          "recall:v8:" +
           crypto.createHash("sha256").update(RERANK_SYSTEM + "\u0000" + prompt).digest("hex").slice(0, 24),
       })
       llmCalls++
-      const picks = parseSelection(res.content ?? "", retrieval.candidates)
+      rerankMs = Date.now() - rerankStarted
+      const parsedSelection = parseSelection(res.content ?? "", retrieval.candidates)
+      if (!parsedSelection.ok) {
+        rerankStatus = "parse_error"
+        rerankUsed = false
+        rerankError = "unparseable or empty reranker selection"
+        warn("reranker returned unparseable output; abstaining", {
+          error: rerankError,
+          elapsed_ms: rerankMs,
+          candidates: retrieval.candidates.length,
+        })
+        return abstain("reranker_parse_error", {
+          ...metaPatch,
+          rerank_used: false,
+          llm_calls: llmCalls,
+          rerank_status: rerankStatus,
+          rerank_ms: rerankMs,
+          rerank_error: rerankError,
+        })
+      }
+      const picks = parsedSelection.picks
         .slice(0, maxSelected)
         .map((pick) => {
           const candidate = retrieval.candidates[pick.index]!
@@ -646,32 +806,70 @@ export async function recallMemories(input: {
         if (c.dense !== null && c.dense < 0.25 && c.meaningfulHits === 0 && c.lexical < 0.2) return false
         return true
       })
+      rerankUsed = true
       if (!selected.length) {
-        const fallback = fallbackSelection(sanitized, retrieval.candidates)
-        if (!fallback) {
-          return abstain("llm_abstained", { ...metaPatch, rerank_used: true, llm_calls: llmCalls })
-        }
-        // The reranker said "nothing is directly relevant", but the message is a
-        // substantive multi-step request and the best candidate is genuinely
-        // on-topic. One short relevant note beats a silent miss on an answerable
-        // task; a short imperative keeps the strict abstain.
-        selected = fallback
+        // Explicit {"selected":[]} is a first-class abstain: NEVER resurrect a
+        // candidate via a deterministic fallback.
+        rerankStatus = "abstain"
+        return abstain("llm_abstained", {
+          ...metaPatch,
+          rerank_used: true,
+          llm_calls: llmCalls,
+          rerank_status: rerankStatus,
+          rerank_ms: rerankMs,
+        })
       }
+      rerankStatus = "ok"
     } catch (err) {
-      opts.log?.("reranker failed; using deterministic fallback", { error: String(err) })
-      selected = deterministicSelect(retrieval.candidates, maxSelected)
-      if (!selected.length) return abstain("reranker_error_no_strong_candidate", { ...metaPatch, llm_calls: llmCalls })
+      rerankMs = Date.now() - rerankStarted
+      const message = err instanceof Error ? err.message : String(err)
+      const timedOut =
+        isTimeoutError(err) ||
+        /(?:timed?\s*out|timeout|abort)/i.test(err instanceof Error ? `${err.name} ${err.message}` : message)
+      rerankStatus = timedOut ? "timeout" : "error"
+      rerankUsed = false
+      rerankError = message
+      warn(`reranker ${timedOut ? "timed out" : "failed"}; abstaining (no blind deterministic fallback)`, {
+        error: message,
+        elapsed_ms: rerankMs,
+        candidates: retrieval.candidates.length,
+      })
+      return abstain(timedOut ? "reranker_timeout" : "reranker_error", {
+        ...metaPatch,
+        rerank_used: false,
+        llm_calls: llmCalls,
+        rerank_status: rerankStatus,
+        rerank_ms: rerankMs,
+        rerank_error: rerankError,
+      })
     }
   } else {
-    selected = deterministicSelect(retrieval.candidates, maxSelected)
-    if (!selected.length) return abstain("no_strong_candidate", metaPatch)
+    rerankStatus = "disabled"
+    const distinctMeaningful = new Set(meaningfulTokens(sanitized.text)).size
+    selected = deterministicSelect(retrieval.candidates, maxSelected, distinctMeaningful)
+    if (!selected.length) {
+      return abstain("no_strong_candidate", {
+        ...metaPatch,
+        rerank_status: rerankStatus,
+        rerank_ms: 0,
+      })
+    }
   }
 
   const rendered = renderMemoryBlock(
     selected.map((c) => c.entry),
     budget,
   )
-  if (!rendered.text) return abstain("nothing_fits_budget", { ...metaPatch, llm_calls: llmCalls })
+  if (!rendered.text) {
+    return abstain("nothing_fits_budget", {
+      ...metaPatch,
+      rerank_used: rerankUsed,
+      llm_calls: llmCalls,
+      rerank_status: rerankStatus,
+      rerank_ms: rerankMs,
+      ...(rerankError ? { rerank_error: rerankError } : {}),
+    })
+  }
 
   return {
     injected_text: rendered.text,
@@ -684,33 +882,31 @@ export async function recallMemories(input: {
       selected: rendered.ids,
       rerank_used: rerankUsed,
       llm_calls: llmCalls,
+      rerank_status: rerankStatus,
+      rerank_ms: rerankMs,
+      ...(rerankError ? { rerank_error: rerankError } : {}),
       reason: "ok",
     },
   }
 }
 
 /**
- * Reranker abstained on a SUBSTANTIVE request: recover the single best
- * on-topic candidate instead of going silent. Short imperatives ("push",
- * "整理仓库", "list the restrictive prompts") are live-state questions and keep
- * the abstain.
+ * No-LLM fallback: only take candidates with a genuinely strong calibrated
+ * signal, zero scope leak and a query with at least 2 distinct meaningful
+ * tokens (at most 2 selected). Global ambiguous leaks never pass.
  */
-function fallbackSelection(sanitized: SanitizedQuery, candidates: Candidate[]): Candidate[] | null {
-  if (sanitized.meaningfulChars < 24) return null
-  const best = candidates[0]
-  if (!best) return null
-  const strongLexical = best.meaningfulHits >= 2 || best.lexical >= 0.35
-  const strongDense = best.dense !== null && best.dense >= 0.5
-  if (!strongLexical && !strongDense) return null
-  return [best]
-}
-
-/** No-LLM fallback: only take candidates with a genuinely strong signal. */
-function deterministicSelect(candidates: Candidate[], maxSelected: number): Candidate[] {
+function deterministicSelect(
+  candidates: Candidate[],
+  maxSelected: number,
+  distinctMeaningfulTokens: number,
+): Candidate[] {
+  if (distinctMeaningfulTokens < 2) return []
   const out: Candidate[] = []
   for (const candidate of candidates) {
-    const strongDense = candidate.dense !== null && candidate.dense >= 0.55
-    const strongLex = candidate.lexical >= 0.45
+    if (candidate.scopeLeak) continue
+    const strongDense =
+      candidate.dense !== null && candidate.dense >= 0.62 && candidate.lexical >= 0.25
+    const strongLex = candidate.meaningfulHits >= 2 && candidate.lexical >= 0.55
     if (!strongDense && !strongLex) continue
     out.push(candidate)
     if (out.length >= Math.min(2, maxSelected)) break
