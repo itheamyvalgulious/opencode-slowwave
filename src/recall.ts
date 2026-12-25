@@ -662,7 +662,7 @@ export async function recallMemories(input: {
   const maxSelected = Math.max(1, opts.maxSelected ?? 3)
   const warn = (message: string, extra?: Record<string, unknown>) => {
     if (opts.warn) opts.warn(message, extra)
-    else console.warn("[opencode-memory] " + message, extra ? JSON.stringify(extra) : "")
+    else console.warn("[opencode-slowwave] " + message, extra ? JSON.stringify(extra) : "")
   }
 
   const baseMeta = {

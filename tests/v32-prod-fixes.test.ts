@@ -1435,7 +1435,7 @@ describe("v3.2 plugin wiring", () => {
     expect(result.block).toBe("")
     expect(result.calls).toBe(1)
     const warnings = (result.warnings as string[]).join("\n")
-    expect(warnings).toContain("[opencode-memory]")
+    expect(warnings).toContain("[opencode-slowwave]")
     expect(warnings).toContain("judge exploded")
     expect(warnings).toContain("reranker")
   })

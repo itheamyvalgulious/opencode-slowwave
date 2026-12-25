@@ -109,7 +109,7 @@ function log(
   extra?: Record<string, unknown>,
 ): void {
   if (level === "debug" && !runtimeConfig.debug) return
-  const prefix = "[opencode-memory]"
+  const prefix = "[opencode-slowwave]"
   const extraStr = extra ? ` ${JSON.stringify(extra)}` : ""
   if (level === "error") {
     console.error(`${prefix} ${message}${extraStr}`)
@@ -1016,7 +1016,7 @@ async function resolveDir(
 // ---------------------------------------------------------------------------
 
 export default {
-  id: "opencode.memory",
+  id: "opencode.slowwave",
 
   async setup(ctx: PluginContext) {
     ctxRef = ctx
