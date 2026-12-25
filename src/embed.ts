@@ -34,8 +34,8 @@ import path from "node:path"
 import { DATA_DIR, type EmbeddingProfile } from "./config.ts"
 import { withTimeout } from "./timeout.ts"
 
-export const OLLAMA_EMBED_URL = process.env.OPENCODE_MEMORY_EMBEDDING_URL ?? "http://127.0.0.1:11434/api/embed"
-export const EMBED_MODEL = process.env.OPENCODE_MEMORY_EMBEDDING_MODEL ?? "qwen3-embedding:0.6b"
+export const OLLAMA_EMBED_URL = process.env.OPENCODE_SLOWWAVE_EMBEDDING_URL ?? process.env.OPENCODE_MEMORY_EMBEDDING_URL ?? "http://127.0.0.1:11434/api/embed"
+export const EMBED_MODEL = process.env.OPENCODE_SLOWWAVE_EMBEDDING_MODEL ?? process.env.OPENCODE_MEMORY_EMBEDDING_MODEL ?? "qwen3-embedding:0.6b"
 export const EMBED_DIM = 1024
 export const OPENAI_EMBED_URL = "https://opencode.ai/inference/go/openai/v1/embeddings"
 export const OPENAI_EMBED_MODEL = "gemini-embedding-2"

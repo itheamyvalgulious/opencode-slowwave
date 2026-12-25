@@ -2,84 +2,103 @@
 // can import constants (e.g. the child-session tool containment contract)
 // without loading the OpenCode plugin runtime.
 
+/** Read OPENCODE_SLOWWAVE_<suffix> first, falling back to legacy OPENCODE_MEMORY_<suffix>. */
+export function readEnv(env: Record<string, string | undefined>, suffix: string): string | undefined {
+  const primary = env[`OPENCODE_SLOWWAVE_${suffix}`]
+  if (primary !== undefined && primary !== "") return primary
+  const legacy = env[`OPENCODE_MEMORY_${suffix}`]
+  return legacy !== undefined && legacy !== "" ? legacy : undefined
+}
+
+function readPrefixedEnv(env: Record<string, string | undefined>, key: string): string | undefined {
+  if (key.startsWith("OPENCODE_SLOWWAVE_")) {
+    return readEnv(env, key.slice("OPENCODE_SLOWWAVE_".length))
+  }
+  if (key.startsWith("OPENCODE_SLOWWAVE_")) {
+    return readEnv(env, key.slice("OPENCODE_SLOWWAVE_".length))
+  }
+  const raw = env[key]
+  return raw !== undefined && raw !== "" ? raw : undefined
+}
+
 export const CONSOLIDATION_TITLE = "memory-consolidation"
 export const RERANK_TITLE = "memory-surfacing"
 
 export const CONFIG = {
-  off: process.env.OPENCODE_MEMORY_OFF === "1",
+  off: readEnv(process.env, "OFF") === "1",
   // 自动记忆(DREAM:session 空闲后自动合并出新记忆)默认关闭。
   // 自动写记忆会大量产出"过程流水账"(status/进度快照),对未来会话没有指导价值,
   // 还挤占检索名额。需要时显式设 OPENCODE_MEMORY_AUTO=1 打开。
-  auto: process.env.OPENCODE_MEMORY_AUTO === "1",
-  debug: process.env.OPENCODE_MEMORY_DEBUG === "1",
-  delayMs: Number(process.env.OPENCODE_MEMORY_DELAY_MS ?? 90000),
+  auto: readEnv(process.env, "AUTO") === "1",
+  debug: readEnv(process.env, "DEBUG") === "1",
+  delayMs: Number(readEnv(process.env, "DELAY_MS") ?? 90000),
   // Active (non-archived) entry cap. Raised from 400 to 600 so the upcoming
   // opencode-learning migration does not immediately push the store into the
   // over-cap archive path.
-  maxEntries: Number(process.env.OPENCODE_MEMORY_MAX_ENTRIES ?? 600),
-  maxFacts: Number(process.env.OPENCODE_MEMORY_MAX_FACTS ?? 18),
-  maxChars: Number(process.env.OPENCODE_MEMORY_MAX_CHARS ?? 2400),
+  maxEntries: Number(readEnv(process.env, "MAX_ENTRIES") ?? 600),
+  maxFacts: Number(readEnv(process.env, "MAX_FACTS") ?? 18),
+  maxChars: Number(readEnv(process.env, "MAX_CHARS") ?? 2400),
   // ACP first-turn frozen block (see buildAcpL0Block). Kept smaller than the
   // passive block: it is prepended to the user message on every turn of the
   // session, including subagent turns.
-  acpMaxChars: Number(process.env.OPENCODE_MEMORY_ACP_MAX_CHARS ?? 1800),
-  acpCoreSlot: Number(process.env.OPENCODE_MEMORY_ACP_CORE_SLOT ?? 5),
+  acpMaxChars: Number(readEnv(process.env, "ACP_MAX_CHARS") ?? 1800),
+  acpCoreSlot: Number(readEnv(process.env, "ACP_CORE_SLOT") ?? 5),
   // Soft archiving: dreamed entries unused for this long are archived (not
   // deleted); archived entries are only hard-dropped past the retention
   // window when the archive exceeds its cap.
-  maxUnusedDays: Number(process.env.OPENCODE_MEMORY_MAX_UNUSED_DAYS ?? 60),
-  archiveRetentionDays: Number(process.env.OPENCODE_MEMORY_ARCHIVE_RETENTION_DAYS ?? 180),
-  archiveCap: Number(process.env.OPENCODE_MEMORY_ARCHIVE_CAP ?? 500),
+  maxUnusedDays: Number(readEnv(process.env, "MAX_UNUSED_DAYS") ?? 60),
+  archiveRetentionDays: Number(readEnv(process.env, "ARCHIVE_RETENTION_DAYS") ?? 180),
+  archiveCap: Number(readEnv(process.env, "ARCHIVE_CAP") ?? 500),
   // Optional DREAM-only model ("providerID/modelID" or
   // "providerID/modelID#variant"). Auto-DREAM on an antigravity-acp session
   // is skipped entirely unless this is configured (see src/acp.ts).
-  dreamModel: process.env.OPENCODE_MEMORY_DREAM_MODEL,
-  transcriptChars: Number(process.env.OPENCODE_MEMORY_TRANSCRIPT_CHARS ?? 12000),
-  sweepIntervalMs: Number(process.env.OPENCODE_MEMORY_SWEEP_MS ?? 10 * 60 * 1000),
-  sweepStartMs: Number(process.env.OPENCODE_MEMORY_SWEEP_START_MS ?? 20000),
-  sweepBatch: Number(process.env.OPENCODE_MEMORY_SWEEP_BATCH ?? 8),
-  gcChildAgeMs: Number(process.env.OPENCODE_MEMORY_GC_CHILD_AGE_MS ?? 10 * 60 * 1000),
-  inProgressTimeoutMs: Number(process.env.OPENCODE_MEMORY_INPROGRESS_TIMEOUT_MS ?? 10 * 60 * 1000),
+  dreamModel: readEnv(process.env, "DREAM_MODEL"),
+  transcriptChars: Number(readEnv(process.env, "TRANSCRIPT_CHARS") ?? 12000),
+  sweepIntervalMs: Number(readEnv(process.env, "SWEEP_MS") ?? 10 * 60 * 1000),
+  sweepStartMs: Number(readEnv(process.env, "SWEEP_START_MS") ?? 20000),
+  sweepBatch: Number(readEnv(process.env, "SWEEP_BATCH") ?? 8),
+  gcChildAgeMs: Number(readEnv(process.env, "GC_CHILD_AGE_MS") ?? 10 * 60 * 1000),
+  inProgressTimeoutMs: Number(readEnv(process.env, "INPROGRESS_TIMEOUT_MS") ?? 10 * 60 * 1000),
   // v3 recall: the abstain-capable reranker is ON by default (precision-first
   // retrieval is the whole point of v3; `OPENCODE_MEMORY_RERANK=0` restores the
   // deterministic-only path).
-  recallRerank: process.env.OPENCODE_MEMORY_RERANK !== "0",
+  recallRerank: readEnv(process.env, "RERANK") !== "0",
   // Turns shorter than this carry no durable question ("推", "整理一下仓库"):
   // no memory lookup happens at all, which keeps live-state commands silent.
-  minSubstantiveChars: Number(process.env.OPENCODE_MEMORY_MIN_SUBSTANTIVE ?? 18),
+  minSubstantiveChars: Number(readEnv(process.env, "MIN_SUBSTANTIVE") ?? 18),
   // Hybrid retrieval: optional semantic reranking stage. Off by default;
   // when enabled it reranks the lexical candidate window through a headless
   // LLM call, cached per query and bounded by a timeout that falls back to
   // the lexical order on any delay. The reranker may ABSTAIN ({"order":[]});
   // abstention surfaces nothing beyond the core slot.
-  rerank: process.env.OPENCODE_MEMORY_RERANK === "1",
-  rerankCandidates: Number(process.env.OPENCODE_MEMORY_RERANK_CANDIDATES ?? 30),
+  rerank: readEnv(process.env, "RERANK") === "1",
+  rerankCandidates: Number(readEnv(process.env, "RERANK_CANDIDATES") ?? 30),
   // Hard deadline for ONE recall-path LLM call. Generous by design: a real
   // reasoning model rerank needs time, and the hook budget is derived from
   // embedTimeoutMs + rerankTimeoutMs so nothing is silently starved.
-  rerankTimeoutMs: Number(process.env.OPENCODE_MEMORY_RERANK_TIMEOUT_MS ?? 20000),
+  rerankTimeoutMs: Number(readEnv(process.env, "RERANK_TIMEOUT_MS") ?? 20000),
   // In-memory recall-LLM response cache TTL (H4): repeated/similar turns reuse
   // the same rerank decision instead of paying for another call.
-  rerankCacheMs: Number(process.env.OPENCODE_MEMORY_RERANK_CACHE_MS ?? 5 * 60 * 1000),
-  coreSlot: Number(process.env.OPENCODE_MEMORY_CORE_SLOT ?? 3),
+  rerankCacheMs: Number(readEnv(process.env, "RERANK_CACHE_MS") ?? 5 * 60 * 1000),
+  coreSlot: Number(readEnv(process.env, "CORE_SLOT") ?? 3),
   // Generous, explicit time budgets (v3.2). Stingy timeouts (1.5s embed / 5s
   // rerank / 6.5s hook) caused needless silent abstains whenever a provider
   // took a couple extra seconds. The hook budget auto-grows to
   // embedTimeoutMs + rerankTimeoutMs + 2000 unless the user explicitly sets a
   // lower value.
-  embedTimeoutMs: Number(process.env.OPENCODE_MEMORY_EMBED_TIMEOUT_MS ?? 10000),
-  hookTimeoutMs: Number(process.env.OPENCODE_MEMORY_HOOK_TIMEOUT_MS ?? 32000),
-  minConsolidationIntervalMs: Number(process.env.OPENCODE_MEMORY_MIN_CONSOLIDATION_INTERVAL_MS ?? 120000),
+  embedTimeoutMs: Number(readEnv(process.env, "EMBED_TIMEOUT_MS") ?? 10000),
+  hookTimeoutMs: Number(readEnv(process.env, "HOOK_TIMEOUT_MS") ?? 32000),
+  minConsolidationIntervalMs: Number(readEnv(process.env, "MIN_CONSOLIDATION_INTERVAL_MS") ?? 120000),
   // Surface exposure bookkeeping is persisted at most once per entry per
   // interval to avoid IO on every prompt. Exposure never refreshes recency.
-  surfaceRefreshMs: Number(process.env.OPENCODE_MEMORY_SURFACE_REFRESH_MS ?? 15 * 60 * 1000),
+  surfaceRefreshMs: Number(readEnv(process.env, "SURFACE_REFRESH_MS") ?? 15 * 60 * 1000),
 }
 
 import path from "path"
 import os from "os"
 
 export const DATA_DIR =
-  process.env.OPENCODE_MEMORY_DIR ?? path.join(os.homedir(), ".local", "share", "opencode", "memory")
+  readEnv(process.env, "DIR") ?? path.join(os.homedir(), ".local", "share", "opencode", "memory")
 export const STORE_FILE = path.join(DATA_DIR, "store.json")
 export const STATE_FILE = path.join(DATA_DIR, "state.json")
 export const SUMMARY_FILE = path.join(DATA_DIR, "SUMMARY.md")
@@ -206,7 +225,7 @@ export function resolvePathAliases(options?: PluginOptions, env: Record<string, 
       : fromOptions && typeof fromOptions === "object"
         ? { ...fromOptions }
         : {}
-  const fromEnv = parseAliasString(env.OPENCODE_MEMORY_PATH_ALIASES ?? "")
+  const fromEnv = parseAliasString(readEnv(env, "PATH_ALIASES") ?? "")
   return { ...base, ...fromEnv }
 }
 
@@ -303,15 +322,15 @@ function num(value: unknown, fallback: number): number {
 }
 
 function envNum(env: Record<string, string | undefined>, key: string, fallback: number): number {
-  const raw = env[key]
-  if (raw === undefined || raw === "") return fallback
+  const raw = readPrefixedEnv(env, key)
+  if (raw === undefined) return fallback
   const value = Number(raw)
   return Number.isFinite(value) ? value : fallback
 }
 
 function boolEnv(env: Record<string, string | undefined>, key: string, fallback: boolean): boolean {
-  const raw = env[key]
-  if (raw === undefined || raw === "") return fallback
+  const raw = readPrefixedEnv(env, key)
+  if (raw === undefined) return fallback
   if (raw === "1" || raw === "true") return true
   if (raw === "0" || raw === "false") return false
   return fallback
@@ -354,9 +373,9 @@ export interface EmbeddingProfile {
   headers?: Record<string, string>
 }
 
-export const EMBEDDING_PROVIDER_ENV = "OPENCODE_MEMORY_EMBEDDING_PROVIDER"
-export const EMBEDDING_FALLBACK_ENV = "OPENCODE_MEMORY_EMBEDDING_FALLBACK"
-export const EMBEDDING_PROFILES_ENV = "OPENCODE_MEMORY_EMBEDDING_PROFILES"
+export const EMBEDDING_PROVIDER_ENV = "OPENCODE_SLOWWAVE_EMBEDDING_PROVIDER"
+export const EMBEDDING_FALLBACK_ENV = "OPENCODE_SLOWWAVE_EMBEDDING_FALLBACK"
+export const EMBEDDING_PROFILES_ENV = "OPENCODE_SLOWWAVE_EMBEDDING_PROFILES"
 export const EMBEDDING_OFF = "off"
 export const DEFAULT_EMBEDDING_PROVIDER = "local-ollama"
 
@@ -497,21 +516,21 @@ export function resolveRuntimeConfig(
   options: PluginOptions = {},
   env: Record<string, string | undefined> = process.env,
 ): RuntimeConfig {
-  const dreamModel = String(env.OPENCODE_MEMORY_DREAM_MODEL ?? "").trim() || options.dreamModel
-  const rerankModel = String(env.OPENCODE_MEMORY_RERANK_MODEL ?? "").trim() || options.rerankModel
+  const dreamModel = String(readEnv(env, "DREAM_MODEL") ?? "").trim() || options.dreamModel
+  const rerankModel = String(readEnv(env, "RERANK_MODEL") ?? "").trim() || options.rerankModel
 
   // ---- v3.1 embedding provider / profiles / fallback ----------------------
-  const envEmbeddingUrl = String(env.OPENCODE_MEMORY_EMBEDDING_URL ?? "").trim()
-  const envEmbeddingModel = String(env.OPENCODE_MEMORY_EMBEDDING_MODEL ?? "").trim()
+  const envEmbeddingUrl = String(readEnv(env, "EMBEDDING_URL") ?? "").trim()
+  const envEmbeddingModel = String(readEnv(env, "EMBEDDING_MODEL") ?? "").trim()
   const legacyUrl = envEmbeddingUrl || options.embeddingUrl
   const legacyModel = envEmbeddingModel || options.embeddingModel
   const embedding = resolveEmbeddingProfiles({
-    profiles: options.embeddingProfiles ?? env[EMBEDDING_PROFILES_ENV],
+    profiles: options.embeddingProfiles ?? readPrefixedEnv(env, EMBEDDING_PROFILES_ENV),
     legacyUrl,
     legacyModel,
   })
   const explicitProvider =
-    String(env[EMBEDDING_PROVIDER_ENV] ?? "").trim() || String(options.embeddingProvider ?? "").trim()
+    String(readPrefixedEnv(env, EMBEDDING_PROVIDER_ENV) ?? "").trim() || String(options.embeddingProvider ?? "").trim()
   // Safe default: the local Ollama provider. Writing an opencode-go profile in
   // the config (or setting OPENCODE_MEMORY_EMBEDDING_PROVIDER) opts into the
   // cloud provider explicitly.
@@ -520,7 +539,7 @@ export function resolveRuntimeConfig(
     : DEFAULT_EMBEDDING_PROVIDER
   const embeddingProvider = explicitProvider || defaultProvider
   const embeddingFallback = resolveEmbeddingFallback(
-    String(env[EMBEDDING_FALLBACK_ENV] ?? "").trim() || options.embeddingFallback,
+    String(readPrefixedEnv(env, EMBEDDING_FALLBACK_ENV) ?? "").trim() || options.embeddingFallback,
     embedding.profiles,
     embeddingProvider,
   )
@@ -533,21 +552,21 @@ export function resolveRuntimeConfig(
         options.embeddingTimeoutMs,
         envNum(
           env,
-          "OPENCODE_MEMORY_EMBED_TIMEOUT_MS",
-          envNum(env, "OPENCODE_MEMORY_EMBEDDING_TIMEOUT_MS", CONFIG.embedTimeoutMs ?? 10000),
+          "OPENCODE_SLOWWAVE_EMBED_TIMEOUT_MS",
+          envNum(env, "OPENCODE_SLOWWAVE_EMBEDDING_TIMEOUT_MS", CONFIG.embedTimeoutMs ?? 10000),
         ),
       ),
     ),
   )
   const rerankTimeoutMs = Math.max(
     0,
-    num(options.rerankTimeoutMs, envNum(env, "OPENCODE_MEMORY_RERANK_TIMEOUT_MS", CONFIG.rerankTimeoutMs)),
+    num(options.rerankTimeoutMs, envNum(env, "OPENCODE_SLOWWAVE_RERANK_TIMEOUT_MS", CONFIG.rerankTimeoutMs)),
   )
   const hookExplicit =
     options.hookTimeoutMs !== undefined ||
-    (env.OPENCODE_MEMORY_HOOK_TIMEOUT_MS !== undefined && env.OPENCODE_MEMORY_HOOK_TIMEOUT_MS !== "")
+    (readEnv(env, "HOOK_TIMEOUT_MS") !== undefined)
   const hookRequested = hookExplicit
-    ? num(options.hookTimeoutMs, envNum(env, "OPENCODE_MEMORY_HOOK_TIMEOUT_MS", CONFIG.hookTimeoutMs ?? 32000))
+    ? num(options.hookTimeoutMs, envNum(env, "OPENCODE_SLOWWAVE_HOOK_TIMEOUT_MS", CONFIG.hookTimeoutMs ?? 32000))
     : (CONFIG.hookTimeoutMs ?? 32000)
   // The hook must cover embed + rerank + overhead. An explicit user value is
   // respected as-is (only floored at 1s); otherwise it grows automatically.
@@ -557,39 +576,39 @@ export function resolveRuntimeConfig(
 
   return {
     off: CONFIG.off,
-    auto: options.auto ?? boolEnv(env, "OPENCODE_MEMORY_AUTO", CONFIG.auto),
-    debug: options.debug ?? boolEnv(env, "OPENCODE_MEMORY_DEBUG", CONFIG.debug),
-    delayMs: envNum(env, "OPENCODE_MEMORY_DELAY_MS", CONFIG.delayMs),
-    maxEntries: envNum(env, "OPENCODE_MEMORY_MAX_ENTRIES", CONFIG.maxEntries),
-    maxFacts: envNum(env, "OPENCODE_MEMORY_MAX_FACTS", CONFIG.maxFacts),
-    maxChars: Math.max(80, num(options.maxChars, envNum(env, "OPENCODE_MEMORY_MAX_CHARS", CONFIG.maxChars))),
-    acpMaxChars: envNum(env, "OPENCODE_MEMORY_ACP_MAX_CHARS", CONFIG.acpMaxChars),
-    acpCoreSlot: envNum(env, "OPENCODE_MEMORY_ACP_CORE_SLOT", CONFIG.acpCoreSlot),
-    maxUnusedDays: envNum(env, "OPENCODE_MEMORY_MAX_UNUSED_DAYS", CONFIG.maxUnusedDays),
-    archiveRetentionDays: envNum(env, "OPENCODE_MEMORY_ARCHIVE_RETENTION_DAYS", CONFIG.archiveRetentionDays),
-    archiveCap: envNum(env, "OPENCODE_MEMORY_ARCHIVE_CAP", CONFIG.archiveCap),
+    auto: options.auto ?? boolEnv(env, "OPENCODE_SLOWWAVE_AUTO", CONFIG.auto),
+    debug: options.debug ?? boolEnv(env, "OPENCODE_SLOWWAVE_DEBUG", CONFIG.debug),
+    delayMs: envNum(env, "OPENCODE_SLOWWAVE_DELAY_MS", CONFIG.delayMs),
+    maxEntries: envNum(env, "OPENCODE_SLOWWAVE_MAX_ENTRIES", CONFIG.maxEntries),
+    maxFacts: envNum(env, "OPENCODE_SLOWWAVE_MAX_FACTS", CONFIG.maxFacts),
+    maxChars: Math.max(80, num(options.maxChars, envNum(env, "OPENCODE_SLOWWAVE_MAX_CHARS", CONFIG.maxChars))),
+    acpMaxChars: envNum(env, "OPENCODE_SLOWWAVE_ACP_MAX_CHARS", CONFIG.acpMaxChars),
+    acpCoreSlot: envNum(env, "OPENCODE_SLOWWAVE_ACP_CORE_SLOT", CONFIG.acpCoreSlot),
+    maxUnusedDays: envNum(env, "OPENCODE_SLOWWAVE_MAX_UNUSED_DAYS", CONFIG.maxUnusedDays),
+    archiveRetentionDays: envNum(env, "OPENCODE_SLOWWAVE_ARCHIVE_RETENTION_DAYS", CONFIG.archiveRetentionDays),
+    archiveCap: envNum(env, "OPENCODE_SLOWWAVE_ARCHIVE_CAP", CONFIG.archiveCap),
     dreamModel,
     rerankModel,
-    transcriptChars: envNum(env, "OPENCODE_MEMORY_TRANSCRIPT_CHARS", CONFIG.transcriptChars),
-    sweepIntervalMs: envNum(env, "OPENCODE_MEMORY_SWEEP_MS", CONFIG.sweepIntervalMs),
-    sweepStartMs: envNum(env, "OPENCODE_MEMORY_SWEEP_START_MS", CONFIG.sweepStartMs),
-    sweepBatch: envNum(env, "OPENCODE_MEMORY_SWEEP_BATCH", CONFIG.sweepBatch),
-    gcChildAgeMs: envNum(env, "OPENCODE_MEMORY_GC_CHILD_AGE_MS", CONFIG.gcChildAgeMs),
-    inProgressTimeoutMs: envNum(env, "OPENCODE_MEMORY_INPROGRESS_TIMEOUT_MS", CONFIG.inProgressTimeoutMs),
+    transcriptChars: envNum(env, "OPENCODE_SLOWWAVE_TRANSCRIPT_CHARS", CONFIG.transcriptChars),
+    sweepIntervalMs: envNum(env, "OPENCODE_SLOWWAVE_SWEEP_MS", CONFIG.sweepIntervalMs),
+    sweepStartMs: envNum(env, "OPENCODE_SLOWWAVE_SWEEP_START_MS", CONFIG.sweepStartMs),
+    sweepBatch: envNum(env, "OPENCODE_SLOWWAVE_SWEEP_BATCH", CONFIG.sweepBatch),
+    gcChildAgeMs: envNum(env, "OPENCODE_SLOWWAVE_GC_CHILD_AGE_MS", CONFIG.gcChildAgeMs),
+    inProgressTimeoutMs: envNum(env, "OPENCODE_SLOWWAVE_INPROGRESS_TIMEOUT_MS", CONFIG.inProgressTimeoutMs),
     // Plugin option rerank wins; otherwise the env default (ON unless "0").
-    recallRerank: options.rerank ?? boolEnv(env, "OPENCODE_MEMORY_RERANK", CONFIG.recallRerank),
+    recallRerank: options.rerank ?? boolEnv(env, "OPENCODE_SLOWWAVE_RERANK", CONFIG.recallRerank),
     // Same switch for the legacy field: an explicit `rerank: true` in
     // opencode.json must not silently resolve to OFF just because the env var
     // is unset (it did, so the two fields disagreed on the same install).
-    rerank: options.rerank ?? boolEnv(env, "OPENCODE_MEMORY_RERANK", CONFIG.rerank),
-    rerankCandidates: envNum(env, "OPENCODE_MEMORY_RERANK_CANDIDATES", CONFIG.rerankCandidates),
+    rerank: options.rerank ?? boolEnv(env, "OPENCODE_SLOWWAVE_RERANK", CONFIG.rerank),
+    rerankCandidates: envNum(env, "OPENCODE_SLOWWAVE_RERANK_CANDIDATES", CONFIG.rerankCandidates),
     rerankTimeoutMs,
-    rerankCacheMs: Math.max(0, envNum(env, "OPENCODE_MEMORY_RERANK_CACHE_MS", CONFIG.rerankCacheMs)),
-    coreSlot: envNum(env, "OPENCODE_MEMORY_CORE_SLOT", CONFIG.coreSlot),
-    surfaceRefreshMs: envNum(env, "OPENCODE_MEMORY_SURFACE_REFRESH_MS", CONFIG.surfaceRefreshMs),
+    rerankCacheMs: Math.max(0, envNum(env, "OPENCODE_SLOWWAVE_RERANK_CACHE_MS", CONFIG.rerankCacheMs)),
+    coreSlot: envNum(env, "OPENCODE_SLOWWAVE_CORE_SLOT", CONFIG.coreSlot),
+    surfaceRefreshMs: envNum(env, "OPENCODE_SLOWWAVE_SURFACE_REFRESH_MS", CONFIG.surfaceRefreshMs),
     minSubstantiveChars: Math.max(
       0,
-      num(options.minSubstantiveChars, envNum(env, "OPENCODE_MEMORY_MIN_SUBSTANTIVE", CONFIG.minSubstantiveChars)),
+      num(options.minSubstantiveChars, envNum(env, "OPENCODE_SLOWWAVE_MIN_SUBSTANTIVE", CONFIG.minSubstantiveChars)),
     ),
     embeddingUrl: legacyUrl || DEFAULT_EMBEDDING_URL,
     embeddingModel: legacyModel || DEFAULT_EMBEDDING_MODEL,
@@ -601,13 +620,13 @@ export function resolveRuntimeConfig(
     embedTimeoutMs,
     syncEmbedBudget: Math.max(
       0,
-      num(options.syncEmbedBudget, envNum(env, "OPENCODE_MEMORY_SYNC_EMBED_BUDGET", 4)),
+      num(options.syncEmbedBudget, envNum(env, "OPENCODE_SLOWWAVE_SYNC_EMBED_BUDGET", 4)),
     ),
-    syncEmbedAll: options.syncEmbedAll ?? boolEnv(env, "OPENCODE_MEMORY_SYNC_EMBED_ALL", false),
-    recallSubagents: options.recallSubagents ?? boolEnv(env, "OPENCODE_MEMORY_RECALL_SUBAGENTS", false),
+    syncEmbedAll: options.syncEmbedAll ?? boolEnv(env, "OPENCODE_SLOWWAVE_SYNC_EMBED_ALL", false),
+    recallSubagents: options.recallSubagents ?? boolEnv(env, "OPENCODE_SLOWWAVE_RECALL_SUBAGENTS", false),
     minConsolidationIntervalMs: Math.max(
       0,
-      envNum(env, "OPENCODE_MEMORY_MIN_CONSOLIDATION_INTERVAL_MS", CONFIG.minConsolidationIntervalMs ?? 120000),
+      envNum(env, "OPENCODE_SLOWWAVE_MIN_CONSOLIDATION_INTERVAL_MS", CONFIG.minConsolidationIntervalMs ?? 120000),
     ),
   }
 }

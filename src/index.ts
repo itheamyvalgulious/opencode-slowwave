@@ -134,7 +134,7 @@ const lastScheduledConsolidation = new Map<string, number>()
 /** Generous upper bound for background consolidation / dedup LLM calls. */
 const BACKGROUND_LLM_TIMEOUT_MS = 180_000
 let ctxRef: PluginContext | undefined = undefined
-/** DREAM-only model, configured via OPENCODE_MEMORY_DREAM_MODEL / options.dreamModel. */
+/** DREAM-only model, configured via OPENCODE_SLOWWAVE_DREAM_MODEL (or OPENCODE_MEMORY_DREAM_MODEL) / options.dreamModel. */
 let dreamModel: ModelRef | undefined = undefined
 /** v3 plugin options (opencode.json `options`) merged with env defaults. */
 let pluginOptions: PluginOptions = {}
@@ -1051,7 +1051,7 @@ export default {
     }
 
     if (runtimeConfig.off) {
-      log("info", "memory disabled via OPENCODE_MEMORY_OFF=1")
+      log("info", "SlowWave disabled via OPENCODE_SLOWWAVE_OFF=1 / OPENCODE_MEMORY_OFF=1")
       return
     }
 

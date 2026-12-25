@@ -75,9 +75,9 @@ export function parsePathAliases(raw: unknown): PathAliases {
   return out
 }
 
-/** Aliases from OPENCODE_MEMORY_PATH_ALIASES (env wins over plugin config at merge time). */
+/** Aliases from OPENCODE_SLOWWAVE_PATH_ALIASES (or legacy OPENCODE_MEMORY_PATH_ALIASES). */
 export function aliasesFromEnv(env: Record<string, string | undefined> = process.env): PathAliases {
-  return parsePathAliases(env.OPENCODE_MEMORY_PATH_ALIASES)
+  return parsePathAliases(env.OPENCODE_SLOWWAVE_PATH_ALIASES || env.OPENCODE_MEMORY_PATH_ALIASES)
 }
 
 function normalizeSlashes(value: string): string {

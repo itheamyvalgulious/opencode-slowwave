@@ -1,12 +1,12 @@
 {
-  "name": "opencode-memory",
+  "name": "opencode-slowwave",
   "version": "3.2.0",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "bench": "bun bench/run.ts"
   },
-  "description": "Local-first persistent memory for OpenCode (v3: canonical scope, precision-first recall, verified dream consolidation).",
+  "description": "SlowWave — Local-first persistent memory for OpenCode (canonical scope, precision-first recall, verified dream consolidation).",
   "type": "module",
   "exports": {
     ".": "./index.ts",
@@ -25,6 +25,7 @@
     "LICENSE"
   ],
   "keywords": [
+    "slowwave",
     "opencode",
     "opencode-plugin",
     "memory",
@@ -36,12 +37,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/itheamyvalgulious/opencode-memory.git"
+    "url": "git+https://github.com/itheamyvalgulious/opencode-slowwave.git"
   },
   "bugs": {
-    "url": "https://github.com/itheamyvalgulious/opencode-memory/issues"
+    "url": "https://github.com/itheamyvalgulious/opencode-slowwave/issues"
   },
-  "homepage": "https://github.com/itheamyvalgulious/opencode-memory#readme",
+  "homepage": "https://github.com/itheamyvalgulious/opencode-slowwave#readme",
   "devDependencies": {
     "@opencode/plugin": "2.0.18",
     "@types/node": "^24",

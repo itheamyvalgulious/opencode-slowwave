@@ -1,4 +1,6 @@
-# Memory benchmark leaderboard
+# SlowWave (`opencode-slowwave`) Memory Benchmark Leaderboard
+
+> Note: `opencode_memory_v3` is the v3 architecture now branded as **SlowWave (`opencode-slowwave`)**; `baseline_v212` is the upstream `opencode-memory` v2.1.2 baseline.
 
 Generated 2026-12-21T15:48:46.785Z from /workspace/bench/results.
 

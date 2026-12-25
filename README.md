@@ -1,10 +1,12 @@
-# opencode-memory
+# SlowWave (`opencode-slowwave`)
+
+> Originally forked from `cioffiAI/opencode-memory` v2; redesigned from the ground up in v3+ as **SlowWave** (canonical scope, precision-first abstain reranking, verified 5-phase `/dream` consolidation). Legacy `OPENCODE_SLOWWAVE_*` environment variables and `~/.local/share/opencode/memory` store paths remain 100% backward compatible.
 
 <video src="https://github.com/user-attachments/assets/b3b06cb6-0b63-4b18-a401-37964fe9e322" controls muted></video>
 
 Local-first persistent memory for OpenCode.
 
-opencode-memory gives OpenCode durable memory across sessions through a
+SlowWave (`opencode-slowwave`) gives OpenCode durable memory across sessions through a
 WRITE → DREAM → SURFACE lifecycle:
 
 - WRITE: explicit memory tools
@@ -17,7 +19,7 @@ v3.0 is a redesign of the SURFACE and DREAM paths around one rule: **a memory
 is only injected when it directly helps the current message**.
 
 - **Canonical project identity** (`src/scope.ts`): `/home/<user>/projects/x`
-  (symlink), configured `pathAliases` / `OPENCODE_MEMORY_PATH_ALIASES` and a
+  (symlink), configured `pathAliases` / `OPENCODE_SLOWWAVE_PATH_ALIASES` and a
   matching sibling on disk all resolve to ONE project id, so a memory written
   under `/dat/projects/x` is found from a session that reports the raw home
   path. Global entries that plainly describe one repository are detected as
@@ -68,7 +70,7 @@ is only injected when it directly helps the current message**.
   prompt, with an explicit data-not-instructions framing
 - **CJK bigram fallback**: Han queries match through 2-grams, not only exact
   substrings
-- **Separate DREAM model**: `OPENCODE_MEMORY_DREAM_MODEL` /
+- **Separate DREAM model**: `OPENCODE_SLOWWAVE_DREAM_MODEL` /
   `dreamModel` keeps consolidation off the conversation model, and ACP
   sessions skip auto-DREAM entirely unless it is configured
 - **Per-memory privacy**: `local-only` facts stay on disk, out of every
@@ -109,7 +111,7 @@ or `opencode.jsonc`):
 {
   "$schema": "https://opencode.ai/config.json",
   "plugin": [
-    "github:itheamyvalgulious/opencode-memory"
+    "github:itheamyvalgulious/opencode-slowwave"
   ]
 }
 ```
@@ -121,7 +123,7 @@ disk):
 {
   "$schema": "https://opencode.ai/config.json",
   "plugin": [
-    "/dat/projects/opencode-plugins/opencode-memory"
+    "/dat/projects/opencode-plugins/opencode-slowwave"
   ]
 }
 ```
@@ -196,41 +198,41 @@ Forgetting is a lifecycle transition, not a delete. `prune()` moves entries to
 (`decayed` / `over-cap` / `unused` / `manual`):
 
 - decoyed entries below the score floor → `decayed`;
-- dreamed entries not recalled/confirmed for `OPENCODE_MEMORY_MAX_UNUSED_DAYS`
+- dreamed entries not recalled/confirmed for `OPENCODE_SLOWWAVE_MAX_UNUSED_DAYS`
   (default 60 days) → `unused`;
 - overflow beyond the active cap → `over-cap`.
 
 Archived entries are excluded from retrieval, the core slot, DREAM inputs and
 default `memory_read` results; `memory_inspect show=archived` lists them and
 `memory_update id=<id>` restores one. They are only hard-dropped past
-`OPENCODE_MEMORY_ARCHIVE_RETENTION_DAYS` (180) when the archive itself exceeds
-`OPENCODE_MEMORY_ARCHIVE_CAP` (500) — under that cap the archive keeps
+`OPENCODE_SLOWWAVE_ARCHIVE_RETENTION_DAYS` (180) when the archive itself exceeds
+`OPENCODE_SLOWWAVE_ARCHIVE_CAP` (500) — under that cap the archive keeps
 everything.
 
 ## Configuration
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `OPENCODE_MEMORY_OFF` | off | `1` disables the plugin. |
-| `OPENCODE_MEMORY_DIR` | `~/.local/share/opencode/memory` | Data directory (store/state/summary). |
-| `OPENCODE_MEMORY_MAX_ENTRIES` | 600 | Cap on ACTIVE entries; overflow is soft-archived (`over-cap`), not deleted. |
-| `OPENCODE_MEMORY_DEBUG` | off | `1` enables trace logging. |
-| `OPENCODE_MEMORY_DELAY_MS` | 90000 | Debounce of consolidation after session idle (3s in tests). |
-| `OPENCODE_MEMORY_RERANK` | off | `1` enables the semantic reranking stage (headless LLM rerank of the candidate window; cached per query; may ABSTAIN; falls back to lexical order on timeout). |
-| `OPENCODE_MEMORY_RERANK_CANDIDATES` | 30 | Candidate window handed to the reranker. |
-| `OPENCODE_MEMORY_RERANK_TIMEOUT_MS` | 8000 | Rerank timeout before lexical fallback. |
-| `OPENCODE_MEMORY_RERANK_CACHE_MS` | 60000 | Per-query rerank cache lifetime. |
-| `OPENCODE_MEMORY_CORE_SLOT` | 3 | Core-tier entries always injected beyond relevance matches. |
-| `OPENCODE_MEMORY_ACP_MAX_CHARS` | 1800 | Budget of the one-shot ACP first-turn L0 block. |
-| `OPENCODE_MEMORY_ACP_CORE_SLOT` | 5 | Core entries included in the ACP L0 block. |
-| `OPENCODE_MEMORY_MAX_UNUSED_DAYS` | 60 | Dreamed entries unused this long are soft-archived (`unused`). |
-| `OPENCODE_MEMORY_ARCHIVE_RETENTION_DAYS` | 180 | Retention of archived entries once the archive is over its cap. |
-| `OPENCODE_MEMORY_ARCHIVE_CAP` | 500 | Archive size below which nothing is ever dropped. |
-| `OPENCODE_MEMORY_DREAM_MODEL` | — | Dedicated model for DREAM/rerank/dedup (`providerID/modelID` or `providerID/modelID#variant`); also settable as the `dreamModel` plugin option. Required for auto-DREAM on `antigravity-acp` sessions. |
-| `OPENCODE_MEMORY_SURFACE_REFRESH_MS` | 900000 | Min interval between two exposure-counter updates for the same entry. |
-| `OPENCODE_MEMORY_AUTO` | off | `1` enables DREAM auto-consolidation after session idle. Off by default: automatic consolidation produces many process-journal entries (`category=status` progress snapshots) that are rarely useful for future sessions and crowd out relevant retrievals. |
-| `OPENCODE_MEMORY_GC_CHILD_AGE_MS` | 600000 | Min age of an orphan child session before auto-removal. |
-| `OPENCODE_MEMORY_INPROGRESS_TIMEOUT_MS` | 600000 | Expiry of the `inProgress` marker (crash recovery). |
+| `OPENCODE_SLOWWAVE_OFF` | off | `1` disables the plugin. |
+| `OPENCODE_SLOWWAVE_DIR` | `~/.local/share/opencode/memory` | Data directory (store/state/summary). |
+| `OPENCODE_SLOWWAVE_MAX_ENTRIES` | 600 | Cap on ACTIVE entries; overflow is soft-archived (`over-cap`), not deleted. |
+| `OPENCODE_SLOWWAVE_DEBUG` | off | `1` enables trace logging. |
+| `OPENCODE_SLOWWAVE_DELAY_MS` | 90000 | Debounce of consolidation after session idle (3s in tests). |
+| `OPENCODE_SLOWWAVE_RERANK` | off | `1` enables the semantic reranking stage (headless LLM rerank of the candidate window; cached per query; may ABSTAIN; falls back to lexical order on timeout). |
+| `OPENCODE_SLOWWAVE_RERANK_CANDIDATES` | 30 | Candidate window handed to the reranker. |
+| `OPENCODE_SLOWWAVE_RERANK_TIMEOUT_MS` | 8000 | Rerank timeout before lexical fallback. |
+| `OPENCODE_SLOWWAVE_RERANK_CACHE_MS` | 60000 | Per-query rerank cache lifetime. |
+| `OPENCODE_SLOWWAVE_CORE_SLOT` | 3 | Core-tier entries always injected beyond relevance matches. |
+| `OPENCODE_SLOWWAVE_ACP_MAX_CHARS` | 1800 | Budget of the one-shot ACP first-turn L0 block. |
+| `OPENCODE_SLOWWAVE_ACP_CORE_SLOT` | 5 | Core entries included in the ACP L0 block. |
+| `OPENCODE_SLOWWAVE_MAX_UNUSED_DAYS` | 60 | Dreamed entries unused this long are soft-archived (`unused`). |
+| `OPENCODE_SLOWWAVE_ARCHIVE_RETENTION_DAYS` | 180 | Retention of archived entries once the archive is over its cap. |
+| `OPENCODE_SLOWWAVE_ARCHIVE_CAP` | 500 | Archive size below which nothing is ever dropped. |
+| `OPENCODE_SLOWWAVE_DREAM_MODEL` | — | Dedicated model for DREAM/rerank/dedup (`providerID/modelID` or `providerID/modelID#variant`); also settable as the `dreamModel` plugin option. Required for auto-DREAM on `antigravity-acp` sessions. |
+| `OPENCODE_SLOWWAVE_SURFACE_REFRESH_MS` | 900000 | Min interval between two exposure-counter updates for the same entry. |
+| `OPENCODE_SLOWWAVE_AUTO` | off | `1` enables DREAM auto-consolidation after session idle. Off by default: automatic consolidation produces many process-journal entries (`category=status` progress snapshots) that are rarely useful for future sessions and crowd out relevant retrievals. |
+| `OPENCODE_SLOWWAVE_GC_CHILD_AGE_MS` | 600000 | Min age of an orphan child session before auto-removal. |
+| `OPENCODE_SLOWWAVE_INPROGRESS_TIMEOUT_MS` | 600000 | Expiry of the `inProgress` marker (crash recovery). |
 
 ### Embedding providers (v3.1): two backends, one switch
 
@@ -296,16 +298,16 @@ with a single field, `embeddingProvider`:
   read from the local SQLite store (60 s memory cache, re-read once on 401) and
   is never logged.
 - **Backward compatible.** `embeddingUrl` / `embeddingModel` (plugin options or
-  `OPENCODE_MEMORY_EMBEDDING_URL` / `OPENCODE_MEMORY_EMBEDDING_MODEL`) still
+  `OPENCODE_SLOWWAVE_EMBEDDING_URL` / `OPENCODE_SLOWWAVE_EMBEDDING_MODEL`) still
   work exactly as before: they override the `local-ollama` profile.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `OPENCODE_MEMORY_EMBEDDING_PROVIDER` | `local-ollama` | Active profile name (`opencode-go`, `local-ollama`, `off`, or a custom profile). |
-| `OPENCODE_MEMORY_EMBEDDING_FALLBACK` | - | Fallback profile name (or `off`). Ignored when unknown or equal to the active one. |
-| `OPENCODE_MEMORY_EMBEDDING_PROFILES` | - | JSON object with profile overrides (same shape as the plugin option). |
-| `OPENCODE_MEMORY_EMBEDDING_URL` | `http://127.0.0.1:11434/api/embed` | Legacy: overrides the `local-ollama` URL. |
-| `OPENCODE_MEMORY_EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | Legacy: overrides the `local-ollama` model. |
+| `OPENCODE_SLOWWAVE_EMBEDDING_PROVIDER` | `local-ollama` | Active profile name (`opencode-go`, `local-ollama`, `off`, or a custom profile). |
+| `OPENCODE_SLOWWAVE_EMBEDDING_FALLBACK` | - | Fallback profile name (or `off`). Ignored when unknown or equal to the active one. |
+| `OPENCODE_SLOWWAVE_EMBEDDING_PROFILES` | - | JSON object with profile overrides (same shape as the plugin option). |
+| `OPENCODE_SLOWWAVE_EMBEDDING_URL` | `http://127.0.0.1:11434/api/embed` | Legacy: overrides the `local-ollama` URL. |
+| `OPENCODE_SLOWWAVE_EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | Legacy: overrides the `local-ollama` model. |
 | `OPENCODE_DB_PATH` | `~/.local/share/opencode/opencode.db` | OpenCode SQLite store used for the `opencode-go` OAuth token. |
 
 `memory_inspect` (`show: "stats"`) and the plugin load log always report the
@@ -402,7 +404,7 @@ framework question, "server in the basement" vs MCP server configuration,
 relational facts like "the brother repairs phones"). No mechanical matching
 bug remains in either set. This is the honest ceiling of zero-dependency
 lexical retrieval; the mitigation path already shipped is the optional
-semantic reranker with abstention (`OPENCODE_MEMORY_RERANK=1`). Embeddings
+semantic reranker with abstention (`OPENCODE_SLOWWAVE_RERANK=1`). Embeddings
 are NOT yet justified by this evidence: the residual errors are intent/attribution
 problems, which bag-of-embeddings only partially addresses.
 
@@ -416,7 +418,7 @@ model provider configured in OpenCode. That provider may be local (e.g.
 Ollama) or remote (a cloud API): if remote, conversation text is sent to that
 provider through the same channels OpenCode already uses — this plugin cannot
 change that. For sensitive conversations use a local provider or set
-`OPENCODE_MEMORY_OFF=1`.
+`OPENCODE_SLOWWAVE_OFF=1`.
 
 ### `local-only` memories: exact guarantee
 
@@ -432,7 +434,7 @@ plugin never includes them in ANY model-visible path:
 
 They are therefore inaccessible to the model in every later session; the only
 supported access path is direct file inspection by the human user
-(`store.json` / `SUMMARY.md` in `OPENCODE_MEMORY_DIR`). Use them as a durable
+(`store.json` / `SUMMARY.md` in `OPENCODE_SLOWWAVE_DIR`). Use them as a durable
 local record of secrets that must never propagate to new contexts.
 
 Two limitations remain, by architecture rather than by omission:
@@ -457,7 +459,7 @@ without duplicates.
 Subagent sessions (`parentID` set) are never consolidated: their turns are
 narrow tool work spawned by another agent, and consolidating them would spend
 tokens on every fan-out while duplicating the parent's lessons. Sessions on the
-`antigravity-acp` provider skip auto-DREAM unless `OPENCODE_MEMORY_DREAM_MODEL`
+`antigravity-acp` provider skip auto-DREAM unless `OPENCODE_SLOWWAVE_DREAM_MODEL`
 is configured, so an idle ACP session can never spawn an unexpected expensive
 agent turn. The extraction prompt admits only durable knowledge earned by
 friction (regressions, non-obvious environment constraints, explicit user
@@ -509,10 +511,10 @@ separately. Both projects are MIT-licensed. Changes from upstream:
 - **Sweep/GC is a no-op**: v2 plugin context has no `session.list` or
   `session.delete`; idle-driven consolidation still fires on `session.idle`
   and terminal-execution events.
-- **DREAM auto-consolidation is off by default** (`OPENCODE_MEMORY_AUTO`; see
+- **DREAM auto-consolidation is off by default** (`OPENCODE_SLOWWAVE_AUTO`; see
   Configuration).
 - **`category=status` force-downgraded to project scope**.
-- **Package name changed** from `@cioffi_ai/opencode-memory` to `opencode-memory`,
+- **Package name changed** from `@cioffi_ai/opencode-memory` to `opencode-slowwave`,
   version 2.0.0. Entrypoint is `index.ts` (TypeScript source, loaded directly
   by OpenCode's plugin loader). `bun.lock` removed; `package-lock.json` added.
 - **Storage format** (`store.json` / `state.json` / `SUMMARY.md`) is

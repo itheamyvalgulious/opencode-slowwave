@@ -22,7 +22,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 const ROOT = join(import.meta.dir, "..")
-const PKG_NAME = "@cioffi_ai/opencode-memory"
+const PKG_NAME = "opencode-slowwave"
 const EXPECTED_TOOLS = [
   "memory_read",
   "memory_write",
@@ -86,8 +86,8 @@ await instance.dispose()
 console.log("OK: " + actual.length + " tools registered, dispose() completed")
 `
 
-const artifactsDir = mkdtempSync(join(tmpdir(), "opencode-memory-artifacts-"))
-const installDir = mkdtempSync(join(tmpdir(), "opencode-memory-install-"))
+const artifactsDir = mkdtempSync(join(tmpdir(), "opencode-slowwave-artifacts-"))
+const installDir = mkdtempSync(join(tmpdir(), "opencode-slowwave-install-"))
 let ok = false
 try {
   step("build")
@@ -109,13 +109,13 @@ try {
   step("install in a clean directory outside the checkout")
   writeFileSync(
     join(installDir, "package.json"),
-    JSON.stringify({ name: "opencode-memory-install-check", private: true }, null, 2),
+    JSON.stringify({ name: "opencode-slowwave-install-check", private: true }, null, 2),
   )
   run(["bun", "add", tarball], installDir)
 
   step("import, initialize, assert tools, dispose")
   writeFileSync(join(installDir, "check.mjs"), CHECK_SCRIPT)
-  const out = run(["bun", "check.mjs"], installDir, { OPENCODE_MEMORY_DIR: join(installDir, "memory") })
+  const out = run(["bun", "check.mjs"], installDir, { OPENCODE_SLOWWAVE_DIR: join(installDir, "memory") })
   process.stdout.write(out)
 
   step("OK — the tarball runs standalone")
