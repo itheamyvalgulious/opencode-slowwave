@@ -128,6 +128,10 @@ export type EmbedOptions = {
   numGpu?: number
   headers?: Record<string, string>
   env?: Record<string, string | undefined>
+  /** Optional asymmetric prefix prepended to recall queries. */
+  queryPrefix?: string
+  /** Optional asymmetric prefix prepended to indexed/document texts. */
+  documentPrefix?: string
 }
 
 export interface EmbeddingCacheFile {
@@ -624,6 +628,15 @@ export type EmbedderDescription = {
   disabled?: boolean
 }
 
+export type EmbedderProbeResult = {
+  ok: boolean
+  latencyMs: number
+  provider: string
+  model: string
+  dim?: number
+  error?: string
+}
+
 export type Embedder = {
   embed: EmbedFn
   /** Vectors already present in the persistent cache; [] for a miss. */
@@ -653,6 +666,8 @@ export type Embedder = {
   describe?: () => EmbedderDescription
   /** v3.2: profile/provider that most recently produced vectors. */
   providerUsed?: () => string
+  /** v3.3: lightweight non-cached connectivity & dimension check. */
+  probe?: (timeoutMs?: number) => Promise<EmbedderProbeResult>
 }
 
 /**
@@ -699,24 +714,45 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
   let cooldownUntil = 0
   let lastProviderUsed = opts.profile ?? type
 
-  const runBatch = async (slice: string[]): Promise<number[][]> => {
+  const queryPrefix = typeof opts.queryPrefix === "string" && opts.queryPrefix.trim() ? opts.queryPrefix : ""
+  const documentPrefix =
+    typeof opts.documentPrefix === "string" && opts.documentPrefix.trim() ? opts.documentPrefix : ""
+  const formatWithPrefix = (raw: string, prefix: string): string => {
+    const cleaned = normalizeForEmbed(raw)
+    if (!cleaned) return ""
+    return prefix ? prefix + cleaned : cleaned
+  }
+  const formatDoc = (raw: string): string => formatWithPrefix(raw, documentPrefix)
+  const formatQuery = (raw: string): string => formatWithPrefix(raw, queryPrefix)
+
+  const runBatch = async (slice: string[], overrideTimeoutMs?: number): Promise<number[][]> => {
+    const reqTimeout = overrideTimeoutMs ?? timeoutMs
     if (type === "openai") {
-      return openaiEmbedBatch(slice, { url, model, dim: activeDim, maxChars, timeoutMs, retries, fetchImpl, ...auth })
+      return openaiEmbedBatch(slice, {
+        url,
+        model,
+        dim: activeDim,
+        maxChars,
+        timeoutMs: reqTimeout,
+        retries: overrideTimeoutMs !== undefined ? 0 : retries,
+        fetchImpl,
+        ...auth,
+      })
     }
     return ollamaEmbedBatch(slice, {
       url,
       model,
       dim: activeDim,
       maxChars,
-      timeoutMs,
-      retries,
+      timeoutMs: reqTimeout,
+      retries: overrideTimeoutMs !== undefined ? 0 : retries,
       fetchImpl,
       keepAlive: opts.keepAlive ?? DEFAULT_KEEP_ALIVE,
       numGpu: opts.numGpu,
     })
   }
 
-  const embed: EmbedFn = async (texts) => {
+  const embedRaw: EmbedFn = async (texts) => {
     const list = Array.isArray(texts) ? texts : []
     const out: number[][] = new Array(list.length)
     const missing: Array<{ idx: number; text: string }> = []
@@ -792,6 +828,12 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
     return out
   }
 
+  const embed: EmbedFn = async (texts) => {
+    const list = Array.isArray(texts) ? texts : []
+    if (!documentPrefix) return embedRaw(list)
+    return embedRaw(list.map((t) => formatDoc(String(t ?? ""))))
+  }
+
   // ---- cache-aware live recall + debounced non-blocking warm-up ----------
   const warmQueue = new Set<string>()
   let warmTimer: ReturnType<typeof setTimeout> | undefined
@@ -806,7 +848,7 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
       while (warmQueue.size > 0) {
         const batch = Array.from(warmQueue).slice(0, 64)
         for (const text of batch) warmQueue.delete(text)
-        await embed(batch)
+        await embedRaw(batch)
         warmDone += batch.length
       }
     } finally {
@@ -816,7 +858,7 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
 
   function scheduleWarm(texts: string[]): void {
     for (const raw of texts) {
-      const text = truncateForEmbed(String(raw ?? ""), maxChars)
+      const text = truncateForEmbed(formatDoc(String(raw ?? "")), maxChars)
       if (text && !cache?.get(text)) warmQueue.add(text)
     }
     if (warming || warmTimer || warmQueue.size === 0) return
@@ -830,40 +872,82 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
 
   const cached = (texts: string[]): number[][] =>
     texts.map((text) => {
-      const prepared = truncateForEmbed(String(text ?? ""), maxChars)
+      const prepared = truncateForEmbed(formatDoc(String(text ?? "")), maxChars)
       return prepared ? cache?.get(prepared) ?? [] : []
     })
   const missing = (texts: string[]): string[] =>
     texts.filter((text) => {
-      const prepared = truncateForEmbed(String(text ?? ""), maxChars)
+      const prepared = truncateForEmbed(formatDoc(String(text ?? "")), maxChars)
       return !!prepared && !cache?.get(prepared)
     })
 
   const embedForRecall: Embedder["embedForRecall"] = async (texts, o = {}) => {
     const list = texts.map((t) => String(t))
-    if (o.syncAll === true) return embed(list)
+    if (list.length === 0) return []
+    const headRaw = formatQuery(list[0] ?? "")
+    const restRaw = list.slice(1).map((t) => formatDoc(t))
+    if (o.syncAll === true) return embedRaw([headRaw, ...restRaw])
     const out: number[][] = new Array(list.length)
     const budget = Math.max(0, o.syncBudget ?? 4)
-    const timeoutMs = o.timeoutMs ?? 10_000
-    const head = list[0] ?? ""
-    const rest = list.slice(1)
-    for (let i = 0; i < rest.length; i++) out[i + 1] = cache?.get(rest[i]!) ?? []
-    const cold: Array<{ text: string; idx: number }> = []
-    for (let i = 0; i < rest.length; i++) {
-      if (!cache?.get(rest[i]!)) cold.push({ text: rest[i]!, idx: i + 1 })
+    const recallTimeoutMs = o.timeoutMs ?? 10_000
+    for (let i = 0; i < restRaw.length; i++) {
+      const prepared = truncateForEmbed(restRaw[i]!, maxChars)
+      out[i + 1] = prepared ? cache?.get(prepared) ?? [] : []
     }
-    const batch = [head, ...cold.slice(0, budget).map((c) => c.text)]
+    const cold: Array<{ rawText: string; origText: string; idx: number }> = []
+    for (let i = 0; i < restRaw.length; i++) {
+      const prepared = truncateForEmbed(restRaw[i]!, maxChars)
+      if (prepared && !cache?.get(prepared)) cold.push({ rawText: restRaw[i]!, origText: list[i + 1]!, idx: i + 1 })
+    }
+    const batch = [headRaw, ...cold.slice(0, budget).map((c) => c.rawText)]
     let vectors: number[][] = []
     try {
-      vectors = await withTimeout(embed(batch), timeoutMs, "query embedding")
+      vectors = await withTimeout(embedRaw(batch), recallTimeoutMs, "query embedding")
     } catch {
       vectors = []
     }
     out[0] = vectors[0] ?? []
     for (let k = 0; k < Math.min(budget, cold.length); k++) out[cold[k]!.idx] = vectors[k + 1] ?? []
-    if (cold.length > budget) scheduleWarm(cold.slice(budget).map((c) => c.text))
+    if (cold.length > budget) scheduleWarm(cold.slice(budget).map((c) => c.origText))
     for (let i = 0; i < out.length; i++) if (!out[i]) out[i] = []
     return out
+  }
+
+  const probe: NonNullable<Embedder["probe"]> = async (probeTimeoutMs = 5000) => {
+    const started = Date.now()
+    const sample = formatQuery("health check") || "health check"
+    try {
+      const vecs = await withTimeout(runBatch([sample], probeTimeoutMs), probeTimeoutMs, "embedding probe")
+      const dim = vecs[0]?.length
+      if (!dim) {
+        return {
+          ok: false,
+          latencyMs: Date.now() - started,
+          provider: opts.profile ?? type,
+          model,
+          error: "empty vector returned",
+        }
+      }
+      if (activeDim === 0) {
+        activeDim = dim
+        cache?.setDim?.(activeDim)
+      }
+      return {
+        ok: true,
+        latencyMs: Date.now() - started,
+        provider: opts.profile ?? type,
+        model,
+        dim,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        provider: opts.profile ?? type,
+        model,
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
   }
 
   return {
@@ -892,6 +976,7 @@ export function createEmbedder(opts: EmbedOptions = {}): Embedder {
       dim: activeDim || undefined,
     }),
     providerUsed: () => lastProviderUsed,
+    probe,
   }
 }
 
@@ -1156,6 +1241,17 @@ export function createProfiledEmbedder(
     },
     describe,
     providerUsed: () => lastProviderUsed,
+    probe: async (probeTimeoutMs?: number) => {
+      const res = await active.probe?.(probeTimeoutMs)
+      if (res) return res
+      return {
+        ok: false,
+        latencyMs: 0,
+        provider: activeName,
+        model: activeProfile.model,
+        error: "probe not supported",
+      }
+    },
   }
 }
 
@@ -1178,7 +1274,9 @@ function buildProfileEmbedder(
     keepAlive: profile.keepAlive ?? DEFAULT_KEEP_ALIVE,
     numGpu: profile.numGpu,
     headers: profile.headers,
-    dim: profile.dim && profile.dim > 0 ? profile.dim : type === "openai" ? 0 : EMBED_DIM,
+    queryPrefix: profile.queryPrefix,
+    documentPrefix: profile.documentPrefix,
+    dim: profile.dim !== undefined ? Math.max(0, Math.trunc(profile.dim)) : type === "openai" ? 0 : EMBED_DIM,
     cache: opts.cache,
     ...(opts.cacheFile !== undefined ? { cacheFile: opts.cacheFile } : {}),
     fetchImpl: opts.fetchImpl,

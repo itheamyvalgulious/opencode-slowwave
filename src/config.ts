@@ -362,7 +362,7 @@ export interface EmbeddingProfile {
   type: EmbeddingTransport
   url: string
   model: string
-  /** Expected vector width (e.g. 3072 for gemini-embedding-2, 1024 for qwen3). */
+  /** Expected vector width (e.g. 3072 for gemini-embedding-2, 1024 for qwen3, 768 for embeddinggemma-2). */
   dim?: number
   auth?: "opencode-oauth" | "none" | "bearer"
   apiKey?: string
@@ -371,6 +371,10 @@ export interface EmbeddingProfile {
   keepAlive?: string
   numGpu?: number
   headers?: Record<string, string>
+  /** Optional asymmetric prefix prepended to recall queries (e.g. "task: search result | query: "). */
+  queryPrefix?: string
+  /** Optional asymmetric prefix prepended to indexed/document texts (e.g. "title: none | text: "). */
+  documentPrefix?: string
 }
 
 export const EMBEDDING_PROVIDER_ENV = "OPENCODE_SLOWWAVE_EMBEDDING_PROVIDER"
@@ -393,6 +397,15 @@ export const BUILTIN_EMBEDDING_PROFILES: Record<string, EmbeddingProfile> = {
     model: DEFAULT_EMBEDDING_MODEL,
     dim: 1024,
     keepAlive: "2m",
+  },
+  "local-embeddinggemma2": {
+    type: "openai",
+    url: "http://127.0.0.1:11435/v1/embeddings",
+    model: "embeddinggemma-2:270m-bf16-text",
+    dim: 768,
+    auth: "none",
+    queryPrefix: "task: search result | query: ",
+    documentPrefix: "title: none | text: ",
   },
 }
 
@@ -423,10 +436,13 @@ export function sanitizeEmbeddingProfile(raw: unknown, base?: EmbeddingProfile):
   if (!url || !model) return undefined
   const type = asEmbeddingTransport(src.type) ?? base?.type ?? inferEmbeddingTransport(url)
   const profile: EmbeddingProfile = { type, url, model }
+  const modelChanged = Boolean(str(src.model) && base?.model && str(src.model) !== base.model)
   const dim =
     typeof src.dim === "number" && Number.isFinite(src.dim) && src.dim >= 0
       ? Math.trunc(src.dim)
-      : base?.dim
+      : modelChanged
+        ? 0
+        : base?.dim
   if (dim !== undefined) profile.dim = dim
   const auth = str(src.auth)
   if (auth === "opencode-oauth" || auth === "none" || auth === "bearer") profile.auth = auth
@@ -444,6 +460,21 @@ export function sanitizeEmbeddingProfile(raw: unknown, base?: EmbeddingProfile):
   if (numGpu !== undefined) profile.numGpu = numGpu
   const headers = asHeaderMap(src.headers) ?? base?.headers
   if (headers) profile.headers = headers
+  // Preserve exact trailing spaces in instruction prefixes (e.g. "query: ").
+  const prefixVal = (v: unknown): string | undefined =>
+    typeof v === "string" ? (v.trim() ? v : "") : undefined
+  const qp = prefixVal(src.queryPrefix)
+  if (qp !== undefined) {
+    if (qp) profile.queryPrefix = qp
+  } else if (!modelChanged && base?.queryPrefix) {
+    profile.queryPrefix = base.queryPrefix
+  }
+  const dp = prefixVal(src.documentPrefix)
+  if (dp !== undefined) {
+    if (dp) profile.documentPrefix = dp
+  } else if (!modelChanged && base?.documentPrefix) {
+    profile.documentPrefix = base.documentPrefix
+  }
   return profile
 }
 
@@ -481,7 +512,13 @@ export function resolveEmbeddingProfiles(input: {
   if (legacyUrl || legacyModel) {
     const ollama =
       profiles["local-ollama"] ?? { type: "ollama" as EmbeddingTransport, url: DEFAULT_EMBEDDING_URL, model: DEFAULT_EMBEDDING_MODEL }
-    profiles["local-ollama"] = { ...ollama, url: legacyUrl || ollama.url, model: legacyModel || ollama.model }
+    const modelChanged = Boolean(legacyModel && legacyModel !== ollama.model)
+    profiles["local-ollama"] = {
+      ...ollama,
+      url: legacyUrl || ollama.url,
+      model: legacyModel || ollama.model,
+      ...(modelChanged ? { dim: 0 } : {}),
+    }
   }
   const map = parseProfileMap(input.profiles)
   const userConfigured: string[] = []

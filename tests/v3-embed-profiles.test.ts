@@ -495,7 +495,7 @@ describe("embedding config", () => {
   test("ships both built-in profiles and a safe local default", () => {
     const cfg = config.resolveRuntimeConfig({}, {})
     expect(cfg.embeddingProvider).toBe("local-ollama")
-    expect(Object.keys(cfg.embeddingProfiles).sort()).toEqual(["local-ollama", "opencode-go"])
+    expect(Object.keys(cfg.embeddingProfiles).sort()).toEqual(["local-embeddinggemma2", "local-ollama", "opencode-go"])
     expect(cfg.embeddingProfiles["opencode-go"]).toMatchObject({
       type: "openai",
       url: "https://opencode.ai/inference/go/openai/v1/embeddings",
