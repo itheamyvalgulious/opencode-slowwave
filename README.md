@@ -255,6 +255,7 @@ with a single field, `embeddingProvider`:
 | --- | --- | --- | --- | --- |
 | `opencode-go` | OpenAI-compatible `POST .../openai/v1/embeddings` | `gemini-embedding-2` | 3072 | OAuth token read read-only from OpenCode's `opencode.db` (`credential.integration_id = 'opencode'`, `.access`) |
 | `local-ollama` | Ollama `POST /api/embed` | `qwen3-embedding:0.6b` | 1024 | none (`keep_alive: "2m"`, optional `numGpu`) |
+| `local-embeddinggemma2` | OpenAI-compatible `POST http://127.0.0.1:11435/v1/embeddings` | `embeddinggemma-2:270m-bf16-text` | 768 | none (`queryPrefix` / `documentPrefix` asymmetric prefixes enabled) |
 | `off` | - | - | - | dense embeddings disabled; lexical FTS5/BM25 + rerank only |
 
 - **Default is `local-ollama`** (offline-safe). Name `opencode-go` in
@@ -287,7 +288,8 @@ with a single field, `embeddingProvider`:
   Profile fields: `type` (`"openai"` | `"ollama"`), `url`, `model`, `dim`
   (expected vector width; auto-populated from the first returned vector when
   `0`), `auth` (`"opencode-oauth"` | `"bearer"` | `"none"`), `apiKey`,
-  `apiKeyEnv`, `dbPath`, `keepAlive`, `numGpu`, `headers`.
+  `apiKeyEnv`, `dbPath`, `keepAlive`, `numGpu`, `headers`, `queryPrefix`,
+  `documentPrefix`.
 - **Switching is dimension-safe.** Cache entries are keyed
   `<profile>:<model>:<sha256(text)>` and each profile owns its own cache file
   (`embeddings.<profile>.json`), so 3072-d `gemini-embedding-2` vectors and
@@ -310,10 +312,14 @@ with a single field, `embeddingProvider`:
 | `OPENCODE_SLOWWAVE_EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | Legacy: overrides the `local-ollama` model. |
 | `OPENCODE_DB_PATH` | `~/.local/share/opencode/opencode.db` | OpenCode SQLite store used for the `opencode-go` OAuth token. |
 
-`memory_inspect` (`show: "stats"`) and the plugin load log always report the
-live backend, e.g. `Embeddings: opencode-go (openai, gemini-embedding-2, 3072-d) |
-fallback local-ollama` - so you can verify which embedder is active without
-reading any credential.
+`memory_inspect` (`show: "stats"` / `show: "status"`), `memory_config`
+(`action: "status"` / `"set"`), and the slash commands `/memory-status` and
+`/memory-config` (or `/memory status` / `/memory config ...`) let you inspect
+live model & embedding health (including an on-demand connectivity probe and
+active-store embedding cache coverage) and update `dreamModel`, `rerankModel`,
+`embeddingProvider`, `embeddingFallback`, `embeddingModel`, `embeddingUrl`,
+`auto`, `rerank`, and timeouts in `opencode.json` with automatic backup and
+immediate in-memory reload.
 
 The benchmark this design was tuned against is published in
 [`docs/BENCHMARK_v3.md`](docs/BENCHMARK_v3.md).

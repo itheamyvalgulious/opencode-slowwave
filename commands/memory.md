@@ -1,16 +1,18 @@
 ---
-description: Gestisci la memoria a lungo termine (leggi, ricordi, aggiornamenti, cancellazioni, ispezione)
+description: Manage SlowWave long-term memory (read, write, update, forget, inspect, status, model config)
 ---
 
-L'utente vuole gestire la propria memoria a lungo termine. Usa gli strumenti dedicati in base alla richiesta:
+Manage the user's long-term memory using the dedicated `memory_*` tools according to the request:
 
-- Lettura/ricerca: usa `memory_read` con la query se presente; riporta un riepilogo conciso dei fatti rilevanti.
-- Salvataggio (`remember <fatto>` o un fatto esplicito): usa `memory_write`; se l'utente menziona "questo progetto" o "questo repo", imposta `scope: "project"`.
-- Correzione (`update <fatto>`): usa `memory_update` cercando prima con `memory_read` se non ha dato un id. Se una memoria è `conflicted`, proporre all'utente di risolverla con `memory_update`.
-- Cancellazione (`forget <testo>`): usa `memory_forget` (con `id` se noto, altrimenti testo).
-- Svuotamento (`clear`): usa `memory_clear`.
-- Origine di una memoria (`why <id>`): usa `memory_why` e riporta provenance e motivazione del ranking.
-- Ispezione (`stats`, `recent`, `conflicts`, `project`, `surfaced`): usa `memory_inspect` con la view corrispondente; in particolare `conflicts` per le memorie da risolvere e `surfaced` per spiegare perché una memoria è stata iniettata.
-- Feedback su una memoria utilmente surfaceata (utile/irrilevante): usa `memory_useful` / `memory_irrelevant` con l'`id`.
+- **Status / health check (`status` / `状态`)**: call `memory_config` with `action: "status", probe: true` (or `memory_inspect` with `show: "status", probe: true`) to report active `dreamModel`, `rerankModel`, `embeddingProvider`/`model`/`url`, live probe latency & health, active cache coverage, and consolidation stats.
+- **Model & config changes (`config` / `model` / `配置` / `模型`)**: call `memory_config` with `action: "set"` and the requested fields (`dreamModel`, `rerankModel`, `embeddingProvider`, `embeddingFallback`, `embeddingProfile`, `embeddingModel`, `embeddingUrl`, `embeddingDim`, `auto`, `rerank`, timeouts); changes are persisted to `opencode.json` with a backup and reloaded in memory immediately.
+- **Read / search**: call `memory_read` with the query if provided; return a concise summary of matching facts.
+- **Save (`remember <fact>`)**: call `memory_write`; if the user refers to the current project/repo, set `scope: "project"`.
+- **Correct (`update <fact>`)**: call `memory_update` (look up id with `memory_read` first if not given; also resolves `CONFLICTED` or restores `ARCHIVED` entries).
+- **Delete (`forget <text>`)**: call `memory_forget`.
+- **Clear (`clear`)**: call `memory_clear`.
+- **Provenance (`why <id>`)**: call `memory_why`.
+- **Inspect (`stats`, `status`, `recent`, `conflicts`, `archived`, `project`, `surfaced`)**: call `memory_inspect` with the matching `show` view.
+- **Feedback**: call `memory_useful` / `memory_irrelevant` with the entry `id`.
 
-Lingua: rispondi nella stessa lingua dell'utente.
+Reply in the same language as the user.

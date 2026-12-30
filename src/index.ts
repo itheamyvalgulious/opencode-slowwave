@@ -59,6 +59,12 @@ import {
   type PluginOptions,
   type RuntimeConfig,
 } from "./config.ts"
+import {
+  formatSlowwaveStatus,
+  patchSlowwaveConfigFile,
+  resolveConfigFilePath,
+  type ConfigPatch,
+} from "./config-file.ts"
 import { createProfiledEmbedder, type Embedder } from "./embed.ts"
 import { recallMemories } from "./recall.ts"
 import { canonicalizeDir } from "./scope.ts"
@@ -131,8 +137,8 @@ let processing = false
 const debounces = new Map<string, ReturnType<typeof setTimeout>>()
 /** v3.2: per-session auto-consolidation cooldown (default 120_000 ms). */
 const lastScheduledConsolidation = new Map<string, number>()
-/** Generous upper bound for background consolidation / dedup LLM calls. */
-const BACKGROUND_LLM_TIMEOUT_MS = 180_000
+/** Generous upper bound for background consolidation / dedup LLM calls (covers max-effort reasoning models). */
+const BACKGROUND_LLM_TIMEOUT_MS = 600_000
 let ctxRef: PluginContext | undefined = undefined
 /** DREAM-only model, configured via OPENCODE_SLOWWAVE_DREAM_MODEL (or OPENCODE_MEMORY_DREAM_MODEL) / options.dreamModel. */
 let dreamModel: ModelRef | undefined = undefined
@@ -934,7 +940,7 @@ async function recallCallLLM(req: {
   const model =
     parseModelRef(isRecall ? (runtimeConfig.rerankModel ?? runtimeConfig.dreamModel) : runtimeConfig.dreamModel) ??
     (isRecall ? undefined : dreamModel)
-  const timeoutMs = req.timeoutMs ?? (isRecall ? runtimeConfig.rerankTimeoutMs : 180_000)
+  const timeoutMs = req.timeoutMs ?? (isRecall ? runtimeConfig.rerankTimeoutMs : BACKGROUND_LLM_TIMEOUT_MS)
   const controller = new AbortController()
   const call = ctx.generate.text(
     (model ? { model, prompt, signal: controller.signal } : { prompt, signal: controller.signal }) as unknown as {
@@ -1015,40 +1021,46 @@ async function resolveDir(
 // Plugin
 // ---------------------------------------------------------------------------
 
+function applyRuntimeOptions(nextOptions: PluginOptions, reason: "load" | "reload" = "load"): void {
+  pluginOptions = nextOptions
+  // ONE resolution point: defaults + env + opencode.json options. Every
+  // subsequent read goes through runtimeConfig (defect #4: no dead options).
+  runtimeConfig = resolveRuntimeConfig(pluginOptions)
+  pathAliases = runtimeConfig.pathAliases
+  // DREAM model: env wins over the plugin option (env is the operator
+  // override, the option travels with the plugin config).
+  dreamModel = parseModelRef(runtimeConfig.dreamModel)
+  embedder?.flush()
+  recallLLMCache.clear()
+  embedder = createProfiledEmbedder(runtimeConfig, {
+    log: (message, extra) => log("debug", message, extra),
+  })
+  // Which backend actually embeds is a first-class fact for the operator:
+  // log it once on load/reload (provider/model/fallback only, never a token).
+  const embeddingInfo = embedder.describe?.()
+  if (!embeddingInfo || embeddingInfo.disabled) {
+    embedder = undefined
+    log("info", `dense embeddings disabled (${reason}); lexical FTS5/BM25 + rerank only`, {
+      provider: embeddingInfo?.provider ?? runtimeConfig.embeddingProvider,
+    })
+  } else {
+    log("info", reason === "load" ? "embeddings active" : "embeddings reloaded", {
+      provider: embeddingInfo.provider,
+      type: embeddingInfo.type,
+      model: embeddingInfo.model,
+      dim: embeddingInfo.dim,
+      fallback: embeddingInfo.fallback ?? "none",
+      cache: "embeddings." + embeddingInfo.provider + ".json",
+    })
+  }
+}
+
 export default {
   id: "opencode.slowwave",
 
   async setup(ctx: PluginContext) {
     ctxRef = ctx
-    pluginOptions = parsePluginOptions(ctx.options)
-    // ONE resolution point: defaults + env + opencode.json options. Every
-    // subsequent read goes through runtimeConfig (defect #4: no dead options).
-    runtimeConfig = resolveRuntimeConfig(pluginOptions)
-    pathAliases = runtimeConfig.pathAliases
-    // DREAM model: env wins over the plugin option (env is the operator
-    // override, the option travels with the plugin config).
-    dreamModel = parseModelRef(runtimeConfig.dreamModel)
-    embedder = createProfiledEmbedder(runtimeConfig, {
-      log: (message, extra) => log("debug", message, extra),
-    })
-    // Which backend actually embeds is a first-class fact for the operator:
-    // log it once on load (provider/model/fallback only, never a token).
-    const embeddingInfo = embedder.describe?.()
-    if (!embeddingInfo || embeddingInfo.disabled) {
-      embedder = undefined
-      log("info", "dense embeddings disabled; lexical FTS5/BM25 + rerank only", {
-        provider: embeddingInfo?.provider ?? runtimeConfig.embeddingProvider,
-      })
-    } else {
-      log("info", "embeddings active", {
-        provider: embeddingInfo.provider,
-        type: embeddingInfo.type,
-        model: embeddingInfo.model,
-        dim: embeddingInfo.dim,
-        fallback: embeddingInfo.fallback ?? "none",
-        cache: "embeddings." + embeddingInfo.provider + ".json",
-      })
-    }
+    applyRuntimeOptions(parsePluginOptions(ctx.options), "load")
 
     if (runtimeConfig.off) {
       log("info", "SlowWave disabled via OPENCODE_SLOWWAVE_OFF=1 / OPENCODE_MEMORY_OFF=1")
@@ -1574,18 +1586,22 @@ export default {
         options: { codemode: false },
         name: "memory_inspect",
         description:
-          "Inspect the memory store: stats (counts by source/scope/tier/status, archived count, recall telemetry, context cost), recent entries, conflicts awaiting resolution, archived entries (restorable), project-scoped entries, or the 'why surfaced' breakdown of the current session's retrieval. All views are limited to entries visible in this project.",
+          "Inspect the memory store: stats (counts by source/scope/tier/status, archived count, recall telemetry, context cost), status (live dream/rerank/embedding model configuration, health, cache coverage, optional live probe), recent entries, conflicts awaiting resolution, archived entries (restorable), project-scoped entries, or the 'why surfaced' breakdown of the current session's retrieval. All views are limited to entries visible in this project.",
         input: {
           type: "object",
           properties: {
             show: {
               type: "string",
-              enum: ["stats", "recent", "conflicts", "archived", "project", "surfaced"],
+              enum: ["stats", "status", "recent", "conflicts", "archived", "project", "surfaced"],
               description: "View to show (default stats)",
             },
             limit: {
               type: "number",
               description: "Max entries in list views (default 10)",
+            },
+            probe: {
+              type: "boolean",
+              description: "When show='status', run a live connectivity & dimension probe against the active embedding endpoint",
             },
           },
           additionalProperties: false,
@@ -1598,6 +1614,21 @@ export default {
           const full = store
           const show = args.show ?? "stats"
           const limit = Math.max(1, Math.min(50, Number(args.limit ?? 10)))
+          if (show === "status") {
+            const state = await getState()
+            const probeRes = args.probe && embedder?.probe ? await embedder.probe(5000) : undefined
+            return {
+              content: formatSlowwaveStatus({
+                runtime: runtimeConfig,
+                embedder,
+                entries: store.entries,
+                archivedCount: store.archived?.length ?? 0,
+                state,
+                configPath: resolveConfigFilePath(),
+                probe: probeRes,
+              }),
+            }
+          }
           const out: string[] = []
           if (show === "stats") {
             const explicit = s.filter((e) => e.source === "explicit").length
@@ -1938,6 +1969,175 @@ export default {
         },
       })
 
+      // ---- memory_config ----
+      editor.add({
+        options: { codemode: false },
+        name: "memory_config",
+        description:
+          "Inspect SlowWave's live status & model configuration (action='status'/'get') or update its model/embedding settings in opencode.json with automatic backup and immediate runtime hot-reload (action='set'). Supports dreamModel, rerankModel, embeddingProvider, embeddingFallback, embeddingProfile, embeddingModel, embeddingUrl, embeddingDim, embeddingType, embeddingAuth, queryPrefix, documentPrefix, auto, rerank, timeouts.",
+        input: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: ["status", "get", "set"],
+              description: "Action to perform (default 'status')",
+            },
+            probe: {
+              type: "boolean",
+              description: "Run a live connectivity & dimension probe on the active embedding endpoint",
+            },
+            dreamModel: {
+              type: "string",
+              description: "DREAM consolidation model ('providerID/modelID', or 'none' to clear)",
+            },
+            rerankModel: {
+              type: "string",
+              description: "Recall reranker model ('providerID/modelID', or 'none' to clear)",
+            },
+            embeddingProvider: {
+              type: "string",
+              description: "Active embedding profile name (e.g. 'local-embeddinggemma2', 'local-ollama', 'opencode-go', 'off', or custom)",
+            },
+            embeddingFallback: {
+              type: "string",
+              description: "Fallback embedding profile name ('local-ollama', 'off', or 'none' to clear)",
+            },
+            embeddingProfile: {
+              type: "string",
+              description: "Profile name to modify when setting embeddingModel/Url/Dim/Type/Auth/Prefixes (defaults to active provider)",
+            },
+            embeddingModel: {
+              type: "string",
+              description: "Model name for the target embedding profile",
+            },
+            embeddingUrl: {
+              type: "string",
+              description: "HTTP(S) endpoint URL for the target embedding profile",
+            },
+            embeddingDim: {
+              type: "number",
+              description: "Expected vector dimension (0 for auto-detect)",
+            },
+            embeddingType: {
+              type: "string",
+              enum: ["openai", "ollama"],
+              description: "Transport type for the target embedding profile",
+            },
+            embeddingAuth: {
+              type: "string",
+              enum: ["none", "bearer", "opencode-oauth"],
+              description: "Authentication mode for OpenAI-compatible embedding profiles",
+            },
+            queryPrefix: {
+              type: "string",
+              description: "Optional prefix prepended to recall queries ('none' to clear)",
+            },
+            documentPrefix: {
+              type: "string",
+              description: "Optional prefix prepended to indexed/document texts ('none' to clear)",
+            },
+            auto: {
+              type: "boolean",
+              description: "Enable or disable automatic idle-session DREAM consolidation",
+            },
+            rerank: {
+              type: "boolean",
+              description: "Enable or disable LLM recall reranking",
+            },
+            rerankTimeoutMs: {
+              type: "number",
+              description: "Recall reranker timeout in milliseconds",
+            },
+            embedTimeoutMs: {
+              type: "number",
+              description: "Live recall embedding timeout in milliseconds",
+            },
+            hookTimeoutMs: {
+              type: "number",
+              description: "Outer context/ACP recall hook timeout in milliseconds",
+            },
+            debug: {
+              type: "boolean",
+              description: "Enable or disable debug logging",
+            },
+            dryRun: {
+              type: "boolean",
+              description: "Preview config changes without writing opencode.json or mutating runtime",
+            },
+          },
+          additionalProperties: false,
+        },
+        async execute(args: any) {
+          const action = String(args?.action ?? "status").toLowerCase()
+          if (action === "status" || action === "get") {
+            const [store, state] = await Promise.all([getStore(), getState()])
+            const probeRes = args?.probe && embedder?.probe ? await embedder.probe(5000) : undefined
+            return {
+              content: formatSlowwaveStatus({
+                runtime: runtimeConfig,
+                embedder,
+                entries: store.entries,
+                archivedCount: store.archived?.length ?? 0,
+                state,
+                configPath: resolveConfigFilePath(),
+                probe: probeRes,
+              }),
+            }
+          }
+
+          const patch: ConfigPatch = {}
+          if (args?.dreamModel !== undefined) patch.dreamModel = String(args.dreamModel)
+          if (args?.rerankModel !== undefined) patch.rerankModel = String(args.rerankModel)
+          if (args?.embeddingProvider !== undefined) patch.embeddingProvider = String(args.embeddingProvider)
+          if (args?.embeddingFallback !== undefined) patch.embeddingFallback = String(args.embeddingFallback)
+          if (args?.embeddingProfile !== undefined) patch.embeddingProfile = String(args.embeddingProfile)
+          if (args?.embeddingModel !== undefined) patch.embeddingModel = String(args.embeddingModel)
+          if (args?.embeddingUrl !== undefined) patch.embeddingUrl = String(args.embeddingUrl)
+          if (args?.embeddingDim !== undefined) patch.embeddingDim = Number(args.embeddingDim)
+          if (args?.embeddingType !== undefined) patch.embeddingType = args.embeddingType
+          if (args?.embeddingAuth !== undefined) patch.embeddingAuth = args.embeddingAuth
+          if (args?.queryPrefix !== undefined) patch.queryPrefix = String(args.queryPrefix)
+          if (args?.documentPrefix !== undefined) patch.documentPrefix = String(args.documentPrefix)
+          if (typeof args?.auto === "boolean") patch.auto = args.auto
+          if (typeof args?.rerank === "boolean") patch.rerank = args.rerank
+          if (args?.rerankTimeoutMs !== undefined) patch.rerankTimeoutMs = Number(args.rerankTimeoutMs)
+          if (args?.embedTimeoutMs !== undefined) patch.embedTimeoutMs = Number(args.embedTimeoutMs)
+          if (args?.hookTimeoutMs !== undefined) patch.hookTimeoutMs = Number(args.hookTimeoutMs)
+          if (typeof args?.debug === "boolean") patch.debug = args.debug
+
+          const res = patchSlowwaveConfigFile(patch, {
+            dryRun: args?.dryRun === true,
+          })
+          if (!res.ok) {
+            return { content: `Config update failed: ${res.error}` }
+          }
+          if (res.changes.length === 0) {
+            return { content: "No configuration changes needed (values already match)." }
+          }
+          if (!res.dryRun && res.options) {
+            applyRuntimeOptions(res.options, "reload")
+          }
+          const probeRes =
+            !res.dryRun && args?.probe && embedder?.probe ? await embedder.probe(5000) : undefined
+          const out: string[] = [
+            res.dryRun
+              ? "Dry run — opencode.json was NOT modified."
+              : "SlowWave configuration updated and reloaded in memory.",
+            `Config file: ${res.configPath}`,
+          ]
+          if (res.backupPath) out.push(`Backup: ${res.backupPath}`)
+          out.push("Changes:")
+          for (const ch of res.changes) out.push(`  - ${ch}`)
+          if (probeRes) {
+            out.push(
+              `Live probe: ${probeRes.ok ? `OK (${probeRes.latencyMs}ms, dim=${probeRes.dim ?? "?"})` : `FAILED (${probeRes.latencyMs}ms): ${probeRes.error ?? "unknown"}`}`,
+            )
+          }
+          return { content: out.join("\n") }
+        },
+      })
+
       // ---- memory_dream ----
       editor.add({
         options: { codemode: false },
@@ -2024,17 +2224,54 @@ export default {
       })
       editor.add({
         name: "memory",
-        description: "Read or update long-term memory using the memory_* tools",
+        description: "Read, update, inspect status, or configure models for long-term memory using the memory_* tools",
         execute: async ({ sessionID, prompt, delivery }) => {
           await ctx.session.prompt({
             sessionID,
             delivery,
             text: [
               "Manage the user's long-term memory using the dedicated memory_* tools.",
+              "For a status check ('status', '状态'), call memory_config with action='status' and probe=true.",
+              "For a model/config change ('config', 'model', '配置', '模型'), call memory_config with action='set' and the requested fields (dreamModel, rerankModel, embeddingProvider, embeddingFallback, embeddingModel, embeddingUrl, embeddingDim, auto, rerank, etc.).",
               "For a write/remember request, call memory_write with the complete fact; do not merely acknowledge it.",
               "For read, update, forget, clear, inspect, why, useful, or irrelevant requests, call the matching memory_* tool.",
               `User memory request: ${prompt.text}`,
             ].join("\n\n"),
+            files: prompt.files,
+          })
+        },
+      })
+      editor.add({
+        name: "memory-status",
+        description: "Show SlowWave memory status, configured dream/rerank/embedding models, cache coverage, and live embedding health probe",
+        execute: async ({ sessionID, prompt, delivery }) => {
+          await ctx.session.prompt({
+            sessionID,
+            delivery,
+            text: [
+              "Call memory_config with action='status' and probe=true, then report the full SlowWave status (dreamModel, rerankModel, embedding provider/model/url/health/probe, active cache coverage, and consolidation stats) clearly to the user.",
+              prompt.text ? `User note: ${prompt.text}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
+            files: prompt.files,
+          })
+        },
+      })
+      editor.add({
+        name: "memory-config",
+        description: "View or update SlowWave model configuration (dreamModel, rerankModel, embeddingProvider, embeddingModel, embeddingFallback, auto, rerank)",
+        execute: async ({ sessionID, prompt, delivery }) => {
+          const note = String(prompt.text ?? "").trim()
+          await ctx.session.prompt({
+            sessionID,
+            delivery,
+            text: note
+              ? [
+                  "Update SlowWave's model/embedding configuration using the memory_config tool (action='set', probe=true when embedding settings change). Parse the user's requested fields cleanly and report the applied diff and backup path.",
+                  `User config request: ${note}`,
+                ].join("\n\n")
+              : "Call memory_config with action='status' and probe=true to display the current SlowWave model configuration and explain which fields can be modified.",
             files: prompt.files,
           })
         },
